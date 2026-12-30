@@ -226,11 +226,11 @@ Saves use shared flash storage (NVS). Installing Launcher for the first time, er
 
 ### M5Burner
 
-For a standalone install, open [Chess for the Cardputer ADV on M5Burner](https://burner.m5stack.com/?firmware=1897200000000000935&source=explore) by **beatsforthemind**. The verified catalog version is **v0.22.0**. Choose it in Version history and select **Burn to device** for a full installation. This replaces M5Launcher.
+For a standalone install, open [Chess for the Cardputer ADV on M5Burner](https://burner.m5stack.com/?firmware=1897200000000000935&source=explore) by **beatsforthemind**. Choose **v0.23.0** in Version history and select **Burn to device**. **This full installation replaces M5Launcher and can erase saved games.**
 
-We verified the public listing and compared its download with the [GitHub factory image](https://github.com/kaini-industries/cardputer-chess/releases/download/v0.22.0/cardputer-chess-0.22.0-m5-burner.bin). All 1,122,848 bytes matched. Installation on physical hardware remains untested.
+We verified the public listing and compared its download with the [GitHub factory image](https://github.com/kaini-industries/cardputer-chess/releases/download/v0.23.0/cardputer-chess-0.23.0-m5-burner.bin). All 1,122,848 bytes matched. Installation on physical hardware remains untested.
 
-Factory image SHA-256 `ecac88c7b9a675f49d35a5da0db140495d970f0207606e6d63741759d719fd5a`
+Factory image SHA-256 `46cbfa655918903ebca7ae0b64974c7a382dee66e4d6be29517b5bc4cdcd3c88`
 
 ### Release Artifacts
 
