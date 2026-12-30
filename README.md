@@ -2,13 +2,17 @@
 
 A chess game for the M5Stack Cardputer Advance featuring local pass-and-play, AI opponent, wireless multiplayer via ESP-NOW, Chess960, timed games, and puzzles. Built with the [CardGFX](lib/cardgfx/README.md) UI framework.
 
-[**Open in M5Burner**](https://burner.m5stack.com/?firmware=1897200000000000935&source=explore) · [GitHub downloads for v0.22.0](https://github.com/kaini-industries/cardputer-chess/releases/tag/v0.22.0) · [Installation and saved games](#installation)
+[**Install with M5Launcher**](#m5launcher) · [Open in M5Burner](https://burner.m5stack.com/?firmware=1897200000000000935&source=explore) · [GitHub releases](https://github.com/kaini-industries/cardputer-chess/releases) · [Installation and saved games](#installation)
 
 [![Cardputer Chess on M5Burner. A ruby-crowned pixel Queen stands between two knights on a castle chessboard.](img/m5burner-queen.png)](https://burner.m5stack.com/?firmware=1897200000000000935&source=explore)
 
-## What's new in v0.22.0
+## What's new in v0.23.0
 
-A pixel-art Queen welcomes you to the arcade lobby. The teal and ivory board has distinct capture markers, separate clocks, a two-column scorebook and keyboard hints that change as you play. [Release notes](docs/releases/v0.22.0.md) cover the redesign, wireless result fixes and save recovery.
+Install Chess from microSD alongside other apps using the [M5Launcher image](#m5launcher). The game, save format and wireless protocol are unchanged from v0.22.0. See the [v0.23.0 release notes](docs/releases/v0.23.0.md).
+
+## The arcade lobby
+
+A pixel-art Queen welcomes you to the arcade lobby. The teal and ivory board has distinct capture markers, separate clocks, a two-column scorebook and keyboard hints that change as you play. The [v0.22.0 release notes](docs/releases/v0.22.0.md) cover the redesign, wireless result fixes and save recovery.
 
 <p>
   <img src="img/arcade-home.png" width="48%" alt="Home screen with a silver-haired Queen in a ruby crown and a highlighted Pass &amp; play option">
@@ -136,7 +140,7 @@ During play, each protocol-v7 packet carries a game and session ID and a truncat
 
 **Quit** requests a resignation. The device records the loss after confirmation. If both players resign at once, the player whose turn it was resigns first. Leaving before confirmation can leave the result unscored on your device.
 
-Both devices must run a protocol-v7 build with matching draw rules. Use v0.22.0 on both devices for consistent handling of simultaneous resignations, draw responses and timeouts. Earlier protocols, including v6, are rejected.
+Both devices must run a protocol-v7 build with matching draw rules. Versions v0.22.0 and v0.23.0 use the same rules for simultaneous resignations, draw responses and timeouts. Earlier protocols, including v6, are rejected.
 
 ## Controls
 
@@ -206,11 +210,23 @@ The side-button **Esc** shortcut returns directly to the lobby from a game-over 
 
 These instructions are for the **M5Stack Cardputer Advance with 8 MB flash**.
 
-**A full installation can erase saved games, profiles, results, puzzle progress and settings.** To keep your data on a compatible partition layout, use the [app-only update](#release-artifacts) at `0x10000` without erasing flash.
+**A full installation can erase saved games, profiles, results, puzzle progress and settings.** If your device runs M5Launcher, use its SD menu. For an existing standalone Chess installation with a compatible partition layout, use the [app-only update](#standalone-flashing) without erasing flash.
+
+### M5Launcher
+
+If your Cardputer Advance already runs [M5Launcher](https://github.com/bmorcelli/Launcher/wiki/Obtaining-binaries-to-launch), follow these steps.
+
+1. Copy `cardputer-chess-0.23.0-m5launcher.bin` from the [release files](#release-artifacts) to a microSD card and insert the card.
+2. Press **Enter** at the Launcher start screen. Open **SD**, select the file and choose **Install**. Launcher chooses the flash slot. **Writing directly to `0x10000` would overwrite Launcher.**
+3. Start Chess and check that the lobby shows **v0.23.0**.
+
+Chess saves local and AI games after each move. To switch apps, wait for the move to finish and restart from the board. Choosing **Menu** in **Leave game?** discards the save. When you return to Chess, select **Resume**.
+
+Saves use shared flash storage (NVS). Installing Launcher for the first time, erasing flash or running another app that clears NVS can remove them. The [hardware test](docs/M5LAUNCHER_HARDWARE_TEST.md) covers switching apps and resuming a saved game. Physical verification is pending.
 
 ### M5Burner
 
-Open [Chess for the Cardputer ADV on M5Burner](https://burner.m5stack.com/?firmware=1897200000000000935&source=explore) by **beatsforthemind**. Choose **v0.22.0** in Version history and select **Burn to device** for a full installation.
+For a standalone install, open [Chess for the Cardputer ADV on M5Burner](https://burner.m5stack.com/?firmware=1897200000000000935&source=explore) by **beatsforthemind**. The verified catalog version is **v0.22.0**. Choose it in Version history and select **Burn to device** for a full installation. This replaces M5Launcher.
 
 We verified the public listing and compared its download with the [GitHub factory image](https://github.com/kaini-industries/cardputer-chess/releases/download/v0.22.0/cardputer-chess-0.22.0-m5-burner.bin). All 1,122,848 bytes matched. Installation on physical hardware remains untested.
 
@@ -218,32 +234,35 @@ Factory image SHA-256 `ecac88c7b9a675f49d35a5da0db140495d970f0207606e6d63741759d
 
 ### Release Artifacts
 
-For manual installation, use files from a single [GitHub release](https://github.com/kaini-industries/cardputer-chess/releases/tag/v0.22.0). The examples below use `0.22.0`. A local build stages the same set in `release/cardputer-chess-0.22.0/`.
+Use files from a single [GitHub release](https://github.com/kaini-industries/cardputer-chess/releases) or [build from source](#build-from-source). The v0.23.0 build stages these files in `release/cardputer-chess-0.23.0/`.
 
 | File | Use |
 |------|-----|
-| `cardputer-chess-0.22.0-m5-burner.bin` | Complete factory image for M5Burner or manual flashing at `0x0000`. It contains the bootloader, partition table, OTA selector, and application. |
-| `cardputer-chess-0.22.0-app.bin` | Application-only update. Flash only at `0x10000`. It preserves NVS profiles, saved games, and other data when upgrading from a compatible partition layout. |
-| `firmware.bin` | Compatibility alias of the application-only image. Flash only at `0x10000`. |
-| `cardputer-chess-0.22.0-cardputer-advance-flash-bundle.zip` | Advanced/manual recovery bundle containing the individual flash components, a flashing guide, and the versioned application image. |
+| `cardputer-chess-0.23.0-m5launcher.bin` | Install from M5Launcher's **SD** menu. Byte-identical to the application-only image. |
+| `cardputer-chess-0.23.0-m5-burner.bin` | Complete standalone factory image. Contains the bootloader, partition table, OTA selector and application. |
+| `cardputer-chess-0.23.0-app.bin` | Application-only update for a compatible standalone installation. |
+| `firmware.bin` | Compatibility alias of the application-only image. |
+| `cardputer-chess-0.23.0-cardputer-advance-flash-bundle.zip` | Advanced/manual recovery bundle containing the individual flash components, a flashing guide, and the versioned application image. |
 | `release-manifest.json` | Machine-readable version, source commit, target, protocol, flash layout, component sizes, build-tool versions, and SHA-256 hashes. |
 | `SHA256SUMS` | Checksums for verifying every downloadable release artifact. |
-| `cardputer-chess-0.22.0-debug.zip` | ELF and map files for crash diagnosis only. |
+| `cardputer-chess-0.23.0-debug.zip` | ELF and map files for crash diagnosis only. |
 
-Verify a download before flashing:
+With all release files in one directory, verify the checksums before flashing.
 
 ```bash
 shasum -a 256 -c SHA256SUMS
 ```
 
-The complete image and manual flash bundle use these Cardputer Advance offsets:
+### Standalone flashing
+
+**Skip these commands if you use M5Launcher.** The standalone factory image and manual flash bundle use the following offsets.
 
 | Offset | Component |
 |--------|-----------|
 | `0x0000` | `bootloader.bin` |
 | `0x8000` | `partitions.bin` |
 | `0xE000` | `boot_app0.bin` (initial OTA selector data) |
-| `0x10000` | `cardputer-chess-0.22.0-app.bin` |
+| `0x10000` | `cardputer-chess-0.23.0-app.bin` |
 
 For a clean manual factory installation, erase the device and write the
 complete image at `0x0000`:
@@ -251,7 +270,7 @@ complete image at `0x0000`:
 ```bash
 esptool.py --chip esp32s3 erase_flash
 esptool.py --chip esp32s3 write_flash --flash_mode dio --flash_size 8MB \
-  0x0000 cardputer-chess-0.22.0-m5-burner.bin
+  0x0000 cardputer-chess-0.23.0-m5-burner.bin
 ```
 
 To update only the application while retaining compatible saved data, skip the
@@ -259,11 +278,11 @@ erase and write the app image at `0x10000`:
 
 ```bash
 esptool.py --chip esp32s3 write_flash --flash_mode dio --flash_size 8MB \
-  0x10000 cardputer-chess-0.22.0-app.bin
+  0x10000 cardputer-chess-0.23.0-app.bin
 ```
 
-Do not exchange those offsets: a complete image only belongs at `0x0000`, and
-an app-only image only belongs at `0x10000`.
+For this standalone layout, always use `0x0000` for the factory image and
+`0x10000` for the app-only image.
 
 ### Build from Source
 
@@ -281,16 +300,20 @@ python3 test/host_regressions/run.py
 
 # Build
 pio run -e cardputer-adv
+```
 
-# Upload to device
+For M5Launcher, copy the [Launcher image](#m5launcher) to microSD after the build.
+
+**Optional standalone USB upload** replaces M5Launcher. Use these commands only for a standalone device.
+
+```bash
 pio run -e cardputer-adv --target upload
 
 # Open serial monitor (115200 baud)
 pio device monitor
 ```
 
-The build generates the complete, app-only, compatibility, flash-bundle,
-debug, manifest, and checksum artifacts described above. The generated
+The build generates the [release artifacts](#release-artifacts) above. The generated
 `bin/cardputer-adv/firmware.bin` is a local compatibility copy. Use the
 versioned release directory and its checksums for distribution. See
 [`docs/RELEASE_CHECKLIST.md`](docs/RELEASE_CHECKLIST.md) for the release and
@@ -324,10 +347,11 @@ hardware-validation gates.
 ├── firmware/                   # Legacy/versioned firmware build artifacts
 ├── release/                    # Clean, version-specific release staging
 ├── docs/
+│   ├── M5LAUNCHER_HARDWARE_TEST.md # Saved game checks across app switches
 │   └── RELEASE_CHECKLIST.md    # Release and hardware validation gates
 ├── pixel_chess_16x16_icons/     # Source PNG sprite sheets
 ├── convert_sprites.py          # Pre-build script: PNG → RGB565 C header
-├── post_build.py               # Post-build script (M5Burner binary, release staging)
+├── post_build.py               # M5Burner and M5Launcher images, release staging
 ├── inject_version.py           # Build script to inject firmware version
 ├── partitions_8MB.csv          # 8MB flash partition table
 ├── platformio.ini              # Build configuration

@@ -257,6 +257,59 @@ void unsavedResultDecision() {
     drainScenes();
 }
 
+// Mirror the moves in docs/M5LAUNCHER_HARDWARE_TEST.md. Each boot creates
+// fresh scenes. Only the mock NVS contents survive, including another app's key.
+void resumeAcrossAppSwitch() {
+    db.clear();
+    uint32_t gameId;
+    {
+        ChessScene scene;
+        LobbyScene lobby;
+        scene.setup();
+        lobby.setup(&scene);
+        CHECK(CardGFX::scenes().push(&lobby));
+        lobby.m_localWhiteProfileIndex = 0;
+        lobby.startLocalGame(255);
+        gameId = scene.m_participants.gameId;
+        for (const Move& move : {Move{{4,1},{4,3}}, Move{{2,6},{2,4}}, Move{{6,0},{5,2}}}) {
+            play(scene, move); // 1. e4 c5 2. Nf3
+            tick(scene, 300);
+        }
+        CHECK(scene.m_historyCount == 3 && !scene.m_gameSaveDirty);
+        drainScenes();
+    }
+
+    const std::vector<uint8_t> otherSave{1, 2, 3};
+    db["other/game"] = otherSave;
+    for (int plies : {3, 4}) {
+        ChessScene scene;
+        LobbyScene lobby;
+        scene.setup();
+        lobby.setup(&scene);
+        CHECK(CardGFX::scenes().push(&lobby));
+        CHECK(lobby.m_resumeAvailable && lobby.m_menuModal.selectedButton() == 0);
+        CHECK(lobby.routeInput({EventType::KeyDown, Key::ENTER}));
+        CHECK(CardGFX::scenes().active() == &scene && scene.m_participants.gameId == gameId);
+        CHECK(scene.m_historyCount == plies && scene.m_moveList.itemCount() == 2);
+        CHECK(!std::strcmp(scene.m_moveList.getItem(0), "1. e4 c5"));
+        CHECK(!std::strcmp(scene.m_moveList.getItem(1), plies == 3 ? "2. Nf3" : "2. Nf3 d6"));
+        CHECK(scene.m_board.at(4,3) == Piece(PieceType::Pawn, PieceColor::White));
+        CHECK(scene.m_board.at(2,4) == Piece(PieceType::Pawn, PieceColor::Black));
+        CHECK(scene.m_board.at(5,2) == Piece(PieceType::Knight, PieceColor::White));
+        if (plies == 3) {
+            CHECK(scene.m_board.sideToMove() == PieceColor::Black && scene.m_boardFlipped);
+            play(scene, Move{{3,6},{3,5}}); // 2... d6
+            tick(scene, 300);
+            CHECK(scene.m_historyCount == 4 && !scene.m_gameSaveDirty);
+        } else {
+            CHECK(scene.m_board.at(3,5) == Piece(PieceType::Pawn, PieceColor::Black));
+            CHECK(scene.m_board.sideToMove() == PieceColor::White && !scene.m_boardFlipped);
+        }
+        drainScenes();
+        CHECK(db.at("other/game") == otherSave);
+    }
+}
+
 void migrationAndHeading() {
     db.clear();
     ChessScene old;
@@ -348,8 +401,9 @@ void run() {
     queuedInputAndConflict();
     discardAndRetry();
     unsavedResultDecision();
+    resumeAcrossAppSwitch();
     migrationAndHeading();
     db.clear();
-    std::puts("Storage regressions passed (puzzle retry, queued input, result recovery, failed saves and erases, migration, resume heading).");
+    std::puts("Storage regressions passed (puzzle retry, queued input, result recovery, failed saves and erases, shared NVS resume, migration, resume heading).");
 }
 } // namespace StorageTests

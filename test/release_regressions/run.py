@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.dont_write_bytecode = True
@@ -25,6 +26,7 @@ VERSION = CONFIG["env:cardputer-adv"]["custom_firmware_version"]
 TAG = f"v{VERSION}"
 COMMIT = "12345678" * 5
 BASE = f"cardputer-chess-{VERSION}"
+LAUNCHER = f"{BASE}-m5launcher.bin"
 WORKFLOW = (ROOT / ".github/workflows/release.yml").read_text()
 
 
@@ -33,19 +35,36 @@ def sha(data):
 
 
 class PackagingTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.packaging = runpy.run_path(str(ROOT / "post_build.py"),
+                                       init_globals={"Import": Mock(), "env": Mock()})
+
     def test_version_and_installation_agree(self):
         installation = (ROOT / "README.md").read_text().split("## Installation", 1)[1]
-        versions = re.findall(r"cardputer-chess-([0-9]+\.[0-9]+\.[0-9]+)", installation)
+        artifacts = installation.split("### Release Artifacts", 1)[1]
+        versions = re.findall(r"cardputer-chess-([0-9]+\.[0-9]+\.[0-9]+)", artifacts)
         self.assertEqual(set(versions), {VERSION})
-        self.assertIn(f"{BASE}-m5-burner.bin", installation)
+        self.assertIn(f"{BASE}-m5-burner.bin", artifacts)
+        self.assertIn(LAUNCHER, artifacts)
+        launcher = installation.partition("### M5Launcher\n")[2].partition("\n### ")[0]
+        self.assertIn(LAUNCHER, launcher)
+        self.assertIn(LAUNCHER, (ROOT / f"docs/releases/{TAG}.md").read_text())
+        procedure = "M5LAUNCHER_HARDWARE_TEST.md"
+        self.assertIn(procedure, (ROOT / "docs/RELEASE_CHECKLIST.md").read_text())
+        self.assertIn(LAUNCHER, (ROOT / "docs" / procedure).read_text())
 
     def test_m5burner_listing_matches_release_notes(self):
         readme = (ROOT / "README.md").read_text()
-        notes = (ROOT / f"docs/releases/{TAG}.md").read_text()
         catalog = readme.partition("### M5Burner\n")[2].partition("\n### ")[0]
         listing = "https://burner.m5stack.com/?firmware=1897200000000000935&source=explore"
         self.assertIn(f"]({listing})", catalog)
-        self.assertIn(TAG, catalog)
+        # The verified M5Burner listing can lag behind the current build.
+        verified = re.search(r"/download/v(\d+\.\d+\.\d+)/cardputer-chess-\1-m5-burner\.bin", catalog)
+        self.assertIsNotNone(verified)
+        catalog_tag = f"v{verified.group(1)}"
+        self.assertIn(f"**{catalog_tag}**", catalog)
+        notes = (ROOT / f"docs/releases/{catalog_tag}.md").read_text()
         cover = "img/m5burner-queen.png"
         self.assertTrue((ROOT / cover).is_file())
         self.assertIn(f"]({cover})]({listing})", readme)
@@ -62,9 +81,7 @@ class PackagingTests(unittest.TestCase):
             self.assertFalse(tracked)
 
     def test_stale_application_rejected_before_alias_creation(self):
-        packaging = runpy.run_path(str(ROOT / "post_build.py"),
-                                   init_globals={"Import": Mock(), "env": Mock()})
-        verify = packaging["_check_application_version"]
+        verify = self.packaging["_check_application_version"]
         with tempfile.TemporaryDirectory() as folder:
             app = Path(folder) / "firmware.bin"
             app.write_bytes(b"image" + TAG.encode() + b"\0")
@@ -73,6 +90,49 @@ class PackagingTests(unittest.TestCase):
                 app.write_bytes(content)
                 with self.assertRaisesRegex(RuntimeError, "version label"):
                     verify(app, TAG)
+
+    def test_launcher_is_the_app_in_staging_manifest_and_checksums(self):
+        # Exercise the actual packager with tiny build outputs and a stand-in for esptool.
+        def merge_images(command):
+            output = command.index("-o") + 1
+            with Path(command[output]).open("wb") as merged:
+                for offset, component in zip(command[output + 1::2], command[output + 2::2]):
+                    merged.seek(int(offset, 0))
+                    merged.write(Path(component).read_bytes())
+
+        with tempfile.TemporaryDirectory() as folder:
+            project = Path(folder)
+            build = project / "build"
+            for name in ("partitions_8MB.csv", "src/chess_net_protocol.h"):
+                (project / name).parent.mkdir(parents=True, exist_ok=True)
+                (project / name).write_bytes((ROOT / name).read_bytes())
+            for name in ("tools/partitions/boot_app0.bin", "esptool.py", "build/bootloader.bin",
+                         "build/partitions.bin", "build/firmware.elf", "build/firmware.map"):
+                (project / name).parent.mkdir(parents=True, exist_ok=True)
+                (project / name).write_bytes(name.encode())
+            application = b"app" + TAG.encode() + b"\0"
+            (build / "firmware.bin").write_bytes(application)
+            env = Mock()
+            env.subst.side_effect = {"$PROJECT_DIR": folder, "$BUILD_DIR": str(build),
+                                     "$PIOENV": "cardputer-adv", "$PYTHONEXE": sys.executable}.__getitem__
+            env.GetProjectOption.side_effect = CONFIG["env:cardputer-adv"].get
+            env.PioPlatform().get_package_dir.return_value = folder
+            with (patch.object(subprocess, "check_call", merge_images),
+                  patch.dict(os.environ, RELEASE_TAG=TAG), patch("builtins.print")):
+                self.packaging["build_release_artifacts"](None, None, env)
+
+            stage = project / "release" / BASE
+            self.assertEqual((project / "firmware" / LAUNCHER).read_bytes(), application)
+            with zipfile.ZipFile(stage / f"{BASE}-cardputer-advance-flash-bundle.zip") as bundle:
+                self.assertIn(LAUNCHER, bundle.read("FLASHING.md").decode())
+            manifest = json.loads((stage / "release-manifest.json").read_text())
+            checksums = (stage / "SHA256SUMS").read_text().splitlines()
+            for name in (f"{BASE}-app.bin", LAUNCHER, "firmware.bin"):
+                self.assertEqual((stage / name).read_bytes(), application)
+                self.assertIn({"file": name, "sizeBytes": len(application), "sha256": sha(application)},
+                              manifest["releaseArtifacts"])
+                self.assertIn(f"{sha(application)}  {name}", checksums)
+            self.assertNotIn(LAUNCHER, [image["file"] for image in manifest["flash"]["images"]])
 
     def test_workflow_separates_promotion_from_build(self):
         build, promote = WORKFLOW.split("  attach-release-assets:")
@@ -93,7 +153,7 @@ class PromotionTests(unittest.TestCase):
                                       "gitCommit": COMMIT}}
         self.files = {
             "release-manifest.json": json.dumps(self.manifest).encode(),
-            "firmware.bin": b"app", f"{BASE}-app.bin": b"app",
+            "firmware.bin": b"app", f"{BASE}-app.bin": b"app", LAUNCHER: b"app",
             f"{BASE}-m5-burner.bin": b"factory", f"{BASE}-debug.zip": b"debug",
             f"{BASE}-cardputer-advance-flash-bundle.zip": b"flash bundle",
         }
@@ -228,12 +288,13 @@ class PromotionTests(unittest.TestCase):
         self.reject()
 
     def test_incomplete_inventory_and_alias_mismatch(self):
-        self.files["firmware.bin"] = b"stale"
-        self.signoff()
-        self.reject()
-        del self.files["firmware.bin"]
-        self.signoff()
-        self.reject()
+        for alias in ("firmware.bin", LAUNCHER):
+            with self.subTest(alias=alias), patch.dict(self.files, {alias: b"stale"}):
+                self.signoff()
+                self.reject()
+                del self.files[alias]
+                self.signoff()
+                self.reject()
 
 
 if __name__ == "__main__":

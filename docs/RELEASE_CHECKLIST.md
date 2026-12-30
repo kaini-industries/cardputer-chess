@@ -26,8 +26,9 @@ artifacts proposed for publication.
       remains within the 8 MB flash layout.
 - [ ] Validate the complete image contains the expected ESP32-S3 segments at
       `0x0000`, `0x8000`, `0xE000`, and `0x10000`.
-- [ ] Confirm `firmware.bin` is byte-identical to the versioned app image, and
-      verify every entry in `SHA256SUMS` against the staged files.
+- [ ] Confirm both `firmware.bin` and `cardputer-chess-X.Y.Z-m5launcher.bin`
+      match `cardputer-chess-X.Y.Z-app.bin` byte for byte. Verify their sizes
+      and hashes in the release manifest and check every entry in `SHA256SUMS`.
 
 The run ID, commit and checksum digest identify the RC. Keep the final
 `X.Y.Z` version embedded throughout testing. No separate RC tag is needed.
@@ -40,12 +41,17 @@ Test on at least two physical M5Stack Cardputer Advance units. Record the
 device revisions, installation path, candidate commit, artifact hashes, tester,
 date, and pass/fail evidence.
 
-- [ ] Device A: erase flash, install the complete image at `0x0000`, then verify
-      cold boot, display, keyboard, side buttons, sound, and persistence after a
-      power cycle.
-- [ ] Device B: install the app-only image at `0x10000` over the previous stable
-      release and confirm compatible profiles, results, saved games, puzzle
-      progress, and settings survive.
+- [ ] On standalone device A, erase flash and install the complete image at
+      `0x0000`. Verify cold boot, display, keyboard, side buttons, sound and
+      persistence after a power cycle.
+- [ ] On standalone device B, install the app-only image at `0x10000` over the
+      previous stable release. Confirm compatible profiles, results, saved
+      games, puzzle progress and settings survive.
+- [ ] Run the [M5Launcher save and resume test](M5LAUNCHER_HARDWARE_TEST.md)
+      on a device with Launcher installed. Use the candidate's
+      `-m5launcher.bin` through the SD menu. Record the other app, Launcher
+      version and both resume results. Direct writes to `0x10000` overwrite
+      Launcher.
 - [ ] For M5Burner testing, use the candidate factory image and verify its
       hash. Check the public catalog separately after it has been updated.
 - [ ] Smoke-test Local, AI, puzzle, timed, save/resume, review, and game-over
@@ -72,7 +78,7 @@ requires a new RC and a fresh pass of the affected gates.
       a fresh test build of a tag and cannot promote it.
 - [ ] Confirm the promotion job verified the original run, tag commit,
       manifest, checksum digest and complete asset set. It attaches the exact
-      seven approved files without rebuilding. Repeating the same dispatch
+      eight approved files without rebuilding. Repeating the same dispatch
       can finish a partial upload when existing assets match.
 - [ ] Download every draft asset, rerun checksum and image-layout validation,
       and compare the results with the RC evidence.

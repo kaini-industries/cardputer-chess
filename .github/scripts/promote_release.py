@@ -45,8 +45,9 @@ def verify_assets(stage, tag, commit, approved):
         raise ValueError("SHA256SUMS differs from the approved candidate")
 
     base = "cardputer-chess-" + tag[1:]
+    aliases = ("firmware.bin", f"{base}-m5launcher.bin")
     required = {
-        "release-manifest.json", "firmware.bin", f"{base}-app.bin",
+        "release-manifest.json", *aliases, f"{base}-app.bin",
         f"{base}-m5-burner.bin", f"{base}-debug.zip",
         f"{base}-cardputer-advance-flash-bundle.zip",
     }
@@ -60,8 +61,9 @@ def verify_assets(stage, tag, commit, approved):
         hashes[name] = expected
     if set(hashes) != required | {"SHA256SUMS"}:
         raise ValueError("Incomplete SHA256SUMS inventory")
-    if hashes["firmware.bin"] != hashes[f"{base}-app.bin"]:
-        raise ValueError("Inconsistent firmware.bin compatibility alias")
+    for alias in aliases:
+        if hashes[alias] != hashes[f"{base}-app.bin"]:
+            raise ValueError(f"Inconsistent {alias} compatibility alias")
     firmware = json.loads((stage / "release-manifest.json").read_text())["firmware"]
     if (firmware["gitCommit"] != commit or firmware["tagCandidate"] != tag
             or firmware["version"] != tag[1:]):

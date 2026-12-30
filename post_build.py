@@ -279,7 +279,14 @@ def _flashing_instructions(name, version, app_filename):
 All addresses below are hexadecimal. These images target an ESP32-S3 with
 8 MB flash and the project's `partitions_8MB.csv` layout.
 
-## Complete component flash
+## M5Launcher
+
+Keep M5Launcher installed by using its SD menu. Copy the separately published
+`{name}-{version}-m5launcher.bin` to microSD and install it through Launcher.
+The bundled `{app_filename}` contains the same bytes. Let Launcher select
+the slot. Writing directly to `0x10000` would overwrite Launcher.
+
+## Standalone component flash
 
 Erase the device, then write all four images:
 
@@ -295,9 +302,8 @@ esptool.py --chip esp32s3 --baud 921600 write_flash --flash_mode dio --flash_siz
 The separately published `{name}-{version}-m5-burner.bin` is the equivalent
 single-file factory image and must be written at `0x0000`.
 
-The separately published `{name}-{version}-app.bin` is application-only. It
-must be written at `0x10000` and should only be used on an already provisioned
-device with the matching partition layout.
+For a standalone update on a matching partition layout, write only
+`{app_filename}` at `0x10000` without erasing flash.
 """.format(name=name, version=version, app_filename=app_filename)
 
 
@@ -392,8 +398,10 @@ def build_release_artifacts(source, target, env):
     os.makedirs(compatibility_bin_dir, exist_ok=True)
     merged_name = "{}-{}-m5-burner.bin".format(firmware_name, firmware_version)
     app_name = "{}-{}-app.bin".format(firmware_name, firmware_version)
+    launcher_name = "{}-{}-m5launcher.bin".format(firmware_name, firmware_version)
     merged_path = os.path.join(compatibility_firmware_dir, merged_name)
     app_path = os.path.join(compatibility_firmware_dir, app_name)
+    launcher_path = os.path.join(compatibility_firmware_dir, launcher_name)
     compatibility_alias = os.path.join(compatibility_bin_dir, "firmware.bin")
 
     print("Merging complete Cardputer Advance image: {}".format(merged_path))
@@ -414,11 +422,6 @@ def build_release_artifacts(source, target, env):
     os.replace(temporary_merged, merged_path)
     _validate_merged_image(merged_path, images, configured_flash_size)
 
-    _copy_file(application, app_path)
-    _copy_file(application, compatibility_alias)
-    if not _files_identical(application, app_path) or not _files_identical(application, compatibility_alias):
-        _fail("application compatibility aliases are not byte-identical")
-
     staging_dir = os.path.realpath(os.path.join(
         project_dir, "release", "{}-{}".format(firmware_name, firmware_version)
     ))
@@ -429,12 +432,14 @@ def build_release_artifacts(source, target, env):
 
     staged_merged = os.path.join(staging_dir, merged_name)
     staged_app = os.path.join(staging_dir, app_name)
+    staged_launcher = os.path.join(staging_dir, launcher_name)
     staged_alias = os.path.join(staging_dir, "firmware.bin")
     _copy_file(merged_path, staged_merged)
-    _copy_file(application, staged_app)
-    _copy_file(application, staged_alias)
-    if not _files_identical(staged_app, staged_alias):
-        _fail("staged firmware.bin is not byte-identical to the versioned app image")
+    # Launcher assigns its own slot and needs only the unmodified application.
+    for path in (app_path, launcher_path, compatibility_alias, staged_app, staged_launcher, staged_alias):
+        _copy_file(application, path)
+        if not _files_identical(application, path):
+            _fail("{} differs from the application image".format(path))
 
     instructions = _flashing_instructions(firmware_name, firmware_version, app_name)
     flash_bundle_name = "{}-{}-cardputer-advance-flash-bundle.zip".format(
@@ -471,6 +476,7 @@ def build_release_artifacts(source, target, env):
     publishable_artifacts = [
         staged_merged,
         staged_app,
+        staged_launcher,
         staged_alias,
         flash_bundle,
         debug_bundle,

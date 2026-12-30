@@ -53,6 +53,9 @@ Coverage:
 - Immediate local and online input during timed slides and AI time management
   under an open Leave Game dialog and near the flag.
 - A real v1 save upgraded by Resume, with complete moved-piece records and undo.
+- The [M5Launcher hardware test](../../docs/M5LAUNCHER_HARDWARE_TEST.md) move
+  sequence across fresh scenes, with a second app's save in mock NVS. Use the
+  hardware procedure to check actual app switching and flash retention.
 - A failed v1 AI migration followed by puzzle, Local, AI and online play, and the rendered
   move panel after returning to a saved game from a puzzle.
 - Failed NVS reads, writes and erases, puzzle retries and incompatible records,

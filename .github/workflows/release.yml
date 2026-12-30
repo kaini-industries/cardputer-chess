@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Existing tag matching the firmware version (for example, v0.21.0)
+        description: Existing tag matching the firmware version (for example, v0.23.0)
         required: true
         type: string
       release_channel:
@@ -173,6 +173,7 @@ jobs:
             "cardputer-chess-${VERSION}-cardputer-advance-flash-bundle.zip"
             "cardputer-chess-${VERSION}-debug.zip"
             "cardputer-chess-${VERSION}-m5-burner.bin"
+            "cardputer-chess-${VERSION}-m5launcher.bin"
             "firmware.bin"
             "release-manifest.json"
           )
@@ -205,12 +206,12 @@ jobs:
             sha256sum --check --strict SHA256SUMS
           )
 
-          cmp --silent \
-            "$STAGE_DIR/cardputer-chess-${VERSION}-app.bin" \
-            "$STAGE_DIR/firmware.bin" || {
-              echo "ERROR: firmware.bin is not identical to the versioned app image" >&2
+          for alias in "firmware.bin" "cardputer-chess-${VERSION}-m5launcher.bin"; do
+            cmp --silent "$STAGE_DIR/cardputer-chess-${VERSION}-app.bin" "$STAGE_DIR/$alias" || {
+              echo "ERROR: $alias is not identical to the versioned app image" >&2
               exit 1
             }
+          done
 
       - name: Verify manifest, partition limits, and merged flash layout
         env:
@@ -243,6 +244,7 @@ jobs:
           publishable = {
               app_name,
               merged_name,
+              f"cardputer-chess-{version}-m5launcher.bin",
               "firmware.bin",
               flash_bundle_name,
               debug_bundle_name,
@@ -428,6 +430,7 @@ jobs:
           retention-days: 30
           path: |
             ${{ steps.version.outputs.stage_dir }}/cardputer-chess-${{ steps.version.outputs.version }}-m5-burner.bin
+            ${{ steps.version.outputs.stage_dir }}/cardputer-chess-${{ steps.version.outputs.version }}-m5launcher.bin
             ${{ steps.version.outputs.stage_dir }}/cardputer-chess-${{ steps.version.outputs.version }}-app.bin
             ${{ steps.version.outputs.stage_dir }}/firmware.bin
             ${{ steps.version.outputs.stage_dir }}/cardputer-chess-${{ steps.version.outputs.version }}-cardputer-advance-flash-bundle.zip
