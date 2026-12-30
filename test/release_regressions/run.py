@@ -37,8 +37,22 @@ class PackagingTests(unittest.TestCase):
         installation = (ROOT / "README.md").read_text().split("## Installation", 1)[1]
         versions = re.findall(r"cardputer-chess-([0-9]+\.[0-9]+\.[0-9]+)", installation)
         self.assertEqual(set(versions), {VERSION})
-        self.assertIn("M5Burner", installation)
-        self.assertIn("has not been verified", installation)
+        self.assertIn(f"{BASE}-m5-burner.bin", installation)
+
+    def test_m5burner_listing_matches_release_notes(self):
+        readme = (ROOT / "README.md").read_text()
+        notes = (ROOT / f"docs/releases/{TAG}.md").read_text()
+        catalog = readme.partition("### M5Burner\n")[2].partition("\n### ")[0]
+        listing = "https://burner.m5stack.com/?firmware=1897200000000000935&source=explore"
+        self.assertIn(f"]({listing})", catalog)
+        self.assertIn(TAG, catalog)
+        cover = "img/m5burner-queen.png"
+        self.assertTrue((ROOT / cover).is_file())
+        self.assertIn(f"]({cover})]({listing})", readme)
+        self.assertIn(f"](../../{cover})]({listing})", notes)
+        digest = re.search(r"Factory image SHA-256 `[0-9a-f]{64}`", catalog)
+        self.assertIsNotNone(digest)
+        self.assertIn(digest.group(0), notes)
 
     def test_build_output_is_ignored(self):
         alias = "bin/cardputer-adv/firmware.bin"

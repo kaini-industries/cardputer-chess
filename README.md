@@ -2,16 +2,20 @@
 
 A chess game for the M5Stack Cardputer Advance featuring local pass-and-play, AI opponent, wireless multiplayer via ESP-NOW, Chess960, timed games, and puzzles. Built with the [CardGFX](lib/cardgfx/README.md) UI framework.
 
+[**Open in M5Burner**](https://burner.m5stack.com/?firmware=1897200000000000935&source=explore) · [GitHub downloads for v0.22.0](https://github.com/kaini-industries/cardputer-chess/releases/tag/v0.22.0) · [Installation and saved games](#installation)
+
+[![Cardputer Chess on M5Burner. A ruby-crowned pixel Queen stands between two knights on a castle chessboard.](img/m5burner-queen.png)](https://burner.m5stack.com/?firmware=1897200000000000935&source=explore)
+
+## What's new in v0.22.0
+
+A pixel-art Queen welcomes you to the arcade lobby. The teal and ivory board has distinct capture markers, separate clocks, a two-column scorebook and keyboard hints that change as you play. [Release notes](docs/releases/v0.22.0.md) cover the redesign, wireless result fixes and save recovery.
+
 <p>
   <img src="img/arcade-home.png" width="48%" alt="Home screen with a silver-haired Queen in a ruby crown and a highlighted Pass &amp; play option">
   <img src="img/arcade-game.png" width="48%" alt="Timed game with separate clocks and side-by-side White and Black moves">
 </p>
 
 These previews show the game at four times the display resolution. The [original device photo](img/chess.jpeg) shows an earlier interface.
-
-## What's new in v0.22.0
-
-A pixel-art Queen welcomes you to the arcade lobby. The teal and ivory board has distinct capture markers, separate clocks, a two-column scorebook and keyboard hints that change as you play. [Release notes](docs/releases/v0.22.0.md) cover the redesign, wireless result fixes and save recovery.
 
 Both devices use a six-digit pair code and authenticated ESP-NOW packets. Upgrade both Cardputers together for protocol v7. Timed local and AI games save the running clock about every five seconds. A king with two knights against a lone king counts as a draw. Puzzle categories open the first unsolved puzzle of that type. Full premoves and complete-game replay archives remain deferred.
 
@@ -200,13 +204,21 @@ The side-button **Esc** shortcut returns directly to the lobby from a game-over 
 
 ## Installation
 
-Use the assets from a single GitHub release for the **M5Stack Cardputer Advance with 8 MB flash**. The examples below use version `0.22.0`. Match the filenames to the release you downloaded. A local build stages the same set in `release/cardputer-chess-0.22.0/`.
+These instructions are for the **M5Stack Cardputer Advance with 8 MB flash**.
+
+**A full installation can erase saved games, profiles, results, puzzle progress and settings.** To keep your data on a compatible partition layout, use the [app-only update](#release-artifacts) at `0x10000` without erasing flash.
 
 ### M5Burner
 
-The factory image is compatible with [M5Burner](https://docs.m5stack.com/en/download). The separate catalog listing has not been verified for this version. Check the listed version and image hash before using it, or flash the verified release file manually. Erasing flash removes saved games, profiles, results, puzzle progress and settings.
+Open [Chess for the Cardputer ADV on M5Burner](https://burner.m5stack.com/?firmware=1897200000000000935&source=explore) by **beatsforthemind**. Choose **v0.22.0** in Version history and select **Burn to device** for a full installation.
+
+We verified the public listing and compared its download with the [GitHub factory image](https://github.com/kaini-industries/cardputer-chess/releases/download/v0.22.0/cardputer-chess-0.22.0-m5-burner.bin). All 1,122,848 bytes matched. Installation on physical hardware remains untested.
+
+Factory image SHA-256 `ecac88c7b9a675f49d35a5da0db140495d970f0207606e6d63741759d719fd5a`
 
 ### Release Artifacts
+
+For manual installation, use files from a single [GitHub release](https://github.com/kaini-industries/cardputer-chess/releases/tag/v0.22.0). The examples below use `0.22.0`. A local build stages the same set in `release/cardputer-chess-0.22.0/`.
 
 | File | Use |
 |------|-----|
