@@ -72,6 +72,7 @@ public:
     // ── Internal (called by SceneManager) ────────────────────────
 
     void tickWidgets(uint32_t dt_ms);
+    void invalidateWidgets();
     void drawWidgets(Canvas& framebuffer, const Theme& theme);
     bool routeInput(const InputEvent& event);
 
@@ -175,6 +176,7 @@ private:
     // Scene stack
     Scene*  m_stack[MAX_SCENE_STACK] = {};
     uint8_t m_stackDepth = 0;
+    uint32_t m_stackRevision = 0;
 
     // Last rendered scene (to detect scene changes and clear framebuffer)
     Scene*     m_lastRendered = nullptr;

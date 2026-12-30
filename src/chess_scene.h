@@ -33,6 +33,7 @@ public:
 
     // Scene lifecycle
     void onEnter() override;
+    void onExit() override { m_sessionActive = false; }
     void onTick(uint32_t dt_ms) override;
     bool onInput(const InputEvent& event) override;
 
@@ -50,6 +51,7 @@ private:
     UIState m_uiState = UIState::SelectPiece;
     UIState m_preExitState = UIState::SelectPiece;
     bool m_leavingToMenu = false;
+    bool m_sessionActive = false;
 
     // ── Display Options ──────────────────────────────────────────
     bool m_useSprites = true;   // true=pixel art, false=text letters
@@ -123,7 +125,8 @@ private:
     uint8_t m_puzzleSolutionStep = 0;
     uint8_t m_puzzleSolutionLen = 0;
     Move m_puzzleSolution[MAX_PUZZLE_SOLUTION_MOVES];
-    PuzzleProgress m_puzzleProgress;
+    PuzzleProgress m_puzzleProgress{};
+    bool m_puzzleProgressPending = false;
     bool m_puzzleAutoPlayPending = false;
     int32_t m_puzzleAutoPlayDelay = 0;
     uint8_t m_puzzleHintLevel = 0;
@@ -186,6 +189,7 @@ private:
     uint16_t      m_lastLocalDrawAcceptEventId = 0;
     bool          m_finishDrawOnAck = false;
     bool          m_clockPausedForDrawAccept = false;
+    bool          m_resignationPending = false;
     ControlNetMsg m_pendingControl;
     uint32_t      m_lastControlSendTime = 0;
     uint8_t       m_controlRetryCount = 0;
@@ -222,6 +226,7 @@ private:
 
     // ── Methods ───────────────────────────────────────────────────
     void newGame();
+    void interruptTimedSlide();
     void onCellAction(uint8_t gridCol, uint8_t gridRow);
     void selectPiece(uint8_t col, uint8_t boardRow);
     void deselectPiece();
@@ -252,9 +257,11 @@ private:
     void requestExitToMenu();
     void cancelExitToMenu();
     void leaveToMenu(bool discardUnsavedResult = false);
+    void finishLeavingLocalGame();
     void leaveOnlineGame(bool force = false,
                          bool discardUnsavedResult = false);
     void quitUnfinishedOnlineGame();
+    void showPendingResignation();
     bool remoteClockRaiseAllowed(PieceColor color, uint32_t sampleMs,
                                  uint32_t maxRaiseMs) const;
     void acceptRemoteClockSample(PieceColor color, uint32_t sampleMs);
@@ -262,6 +269,7 @@ private:
     bool navigateBoardCursor(uint8_t key, uint8_t currentCol, uint8_t currentRow,
                              uint8_t& nextCol, uint8_t& nextRow);
     void rebuildMoveList();
+    void showPuzzleResult();
 
     // Review mode
     void enterReviewMode();
@@ -272,6 +280,7 @@ private:
     static void formatTime(char* buf, uint8_t bufLen, uint32_t ms);
 
     // Persistence
+    bool canEditGame() const;
     bool saveGameState();
 
     // Network methods
@@ -347,6 +356,7 @@ public:
     // Called by LobbyScene to start puzzle mode
     void setPuzzleMode(uint8_t puzzleIndex);
     void clearPuzzleMode();
+    bool flushPuzzleProgress();
 
     // Cell renderer -- draws pieces and highlights on the board
     static void renderCell(Canvas& canvas, uint8_t col, uint8_t row,

@@ -6,5 +6,6 @@
 .claude
 .DS_Store
 firmware/*.bin
+/bin/cardputer-adv/firmware.bin
 /release/
 audits/

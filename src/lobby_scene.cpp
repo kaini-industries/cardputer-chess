@@ -174,6 +174,7 @@ bool LobbyScene::commitPendingResult(const GameSummary& pending) {
     const ProfileStorage::SummaryMatch match =
         ProfileStorage::findSummary(m_profiles, pending);
     if (match == ProfileStorage::SummaryMatch::Conflict) {
+        m_conflictingResult = pending;
         markStorageUnavailable(
             "Result conflicts with history. Data was preserved.");
         return false;
@@ -208,6 +209,7 @@ bool LobbyScene::commitPendingResult(const GameSummary& pending) {
 bool LobbyScene::refreshPersistentState() {
     m_storageReady = false;
     m_resumeAvailable = false;
+    m_conflictingResult = GameSummary{};
 
     // Read the journal first. A confirmed missing profile may then be created,
     // but corrupt, future-version, and unreadable profile bytes are untouched.
@@ -334,6 +336,39 @@ void LobbyScene::showStorageUnavailable() {
     m_menuModal.setEscapeCallback([]() {});
     m_menuModal.addButton("Retry", [this]() {
         m_menuModal.hide();
+        showMenu();
+    });
+    if (m_conflictingResult.gameId != 0) {
+        m_menuModal.addButton("Keep history", [this]() { confirmKeepHistory(); });
+    }
+    m_menuModal.show();
+    focusChain().focusWidget(&m_menuModal);
+}
+
+void LobbyScene::confirmKeepHistory() {
+    m_menuModal.clearButtons();
+    m_menuModal.setTitle("Keep recorded result?");
+    m_menuModal.setMessage("Discard conflicting result and its saved game? History stays.");
+    auto cancel = [this]() { showStorageUnavailable(); };
+    m_menuModal.setEscapeCallback(cancel);
+    m_menuModal.addButton("Cancel", cancel);
+    m_menuModal.addButton("Discard", [this]() {
+        // Only resolve the exact conflict the player saw. Preserve a newer
+        // pending result or a different game if storage changed meanwhile.
+        GameSummary pending;
+        ProfileData profiles;
+        const bool sameConflict =
+            ProfileStorage::loadPendingResult(pending) == ProfileStorage::LoadStatus::Loaded &&
+            ProfileStorage::summariesEqual(pending, m_conflictingResult) &&
+            ProfileStorage::load(profiles) == ProfileStorage::LoadStatus::Loaded &&
+            ProfileStorage::findSummary(profiles, pending) ==
+                ProfileStorage::SummaryMatch::Conflict;
+        if (sameConflict && (!clearRecoveredGameState(pending) ||
+                             !ProfileStorage::clearPendingResult(pending))) {
+            markStorageUnavailable("Could not clear pending result. Retry.");
+            showStorageUnavailable();
+            return;
+        }
         showMenu();
     });
     m_menuModal.show();
@@ -1327,7 +1362,6 @@ void LobbyScene::connectToHost(uint8_t hostIdx) {
 
     m_localKeyPair = makePairingKeyPair();
     m_localMatchConfirmed = false;
-    m_startAckLatched = false;
     m_pairCodeVisible = false;
     m_pendingAccept = AcceptGameMsg();
     m_pendingAccept.header.gameId = m_gameId;
@@ -1407,7 +1441,6 @@ void LobbyScene::clearPairingSecrets() {
     wipeBytes(m_peerPublicKey, sizeof(m_peerPublicKey));
     wipeBytes(m_macKey, sizeof(m_macKey));
     m_localMatchConfirmed = false;
-    m_startAckLatched = false;
     m_pairCodeVisible = false;
 }
 
@@ -1430,25 +1463,24 @@ void LobbyScene::confirmPairMatch() {
     m_localMatchConfirmed = true;
     m_pairCodeVisible = false;
     m_menuModal.hide();
-    if (m_state == LobbyState::WaitingForStartAck) {
-        tryFinishHostPairing();
-        return;
-    }
     if (m_state == LobbyState::Joining && m_connecting) {
-        GameStartAckMsg ack;
-        ack.header.gameId = m_gameId;
-        ack.header.sessionId = m_sessionId;
-        stampSessionPacket(&ack, sizeof(ack), m_macKey);
-        EspNowTransport::instance().send(
-            reinterpret_cast<const uint8_t*>(&ack), sizeof(ack));
-        onPaired();
+        // GameStart is an invitation to compare codes. Only the host's
+        // in-game heartbeat proves that the other player also chose Match.
+        m_statusLabel.setText("Waiting for host...");
+        sendStartAck();
+    } else if (m_state == LobbyState::WaitingForStartAck) {
+        m_statusLabel.setText("Waiting for opponent...");
     }
 }
 
-void LobbyScene::tryFinishHostPairing() {
-    if (m_state != LobbyState::WaitingForStartAck) return;
-    if (!m_localMatchConfirmed || !m_startAckLatched) return;
-    onPaired();
+void LobbyScene::sendStartAck() {
+    GameStartAckMsg ack;
+    ack.header.gameId = m_gameId;
+    ack.header.sessionId = m_sessionId;
+    stampSessionPacket(&ack, sizeof(ack), m_macKey);
+    m_lastStartSendTime = millis();
+    EspNowTransport::instance().send(
+        reinterpret_cast<const uint8_t*>(&ack), sizeof(ack));
 }
 
 void LobbyScene::cancelPairing() {
@@ -1538,7 +1570,6 @@ void LobbyScene::onTick(uint32_t /*dt_ms*/) {
             m_sessionId = randomSessionId();
             m_reackGameStart = false;
             m_localMatchConfirmed = false;
-            m_startAckLatched = false;
             NetCrypto::deriveMacKey(shared, m_macKey);
             char sas[7];
             NetCrypto::deriveSas(shared, m_localKeyPair.publicKey,
@@ -1560,7 +1591,6 @@ void LobbyScene::onTick(uint32_t /*dt_ms*/) {
             // Leave the hosting broadcast before the human compares codes.
             m_state = LobbyState::WaitingForStartAck;
             m_stateStartTime = millis();
-            m_startAckRetries = 0;
             m_lastStartSendTime = m_stateStartTime;
             if (!transport.send(
                     reinterpret_cast<const uint8_t*>(&m_pendingStart),
@@ -1604,11 +1634,13 @@ void LobbyScene::onTick(uint32_t /*dt_ms*/) {
                 sessionPacketTagMatches(buf, len, m_macKey)) {
                 GameStartAckMsg ack;
                 memcpy(&ack, buf, sizeof(ack));
-                if (isValidGameHeader(ack.header, NetMsgType::GameStartAck,
+                // Do not use a latched acknowledgement from a joiner who
+                // may have cancelled while we were comparing the code.
+                if (m_localMatchConfirmed &&
+                    isValidGameHeader(ack.header, NetMsgType::GameStartAck,
                                       m_gameId, m_sessionId)) {
-                    m_startAckLatched = true;
-                    tryFinishHostPairing();
-                    if (m_state == LobbyState::Paired) return;
+                    onPaired();
+                    return;
                 }
             } else if (len == sizeof(AcceptGameMsg) &&
                        type == NetMsgType::AcceptGame) {
@@ -1628,22 +1660,47 @@ void LobbyScene::onTick(uint32_t /*dt_ms*/) {
         }
 
         if (now - m_lastStartSendTime > 200) {
-            if (!transport.send(
-                    reinterpret_cast<const uint8_t*>(&m_pendingStart),
-                    sizeof(m_pendingStart))) {
-                m_statusLabel.setText("Game start failed");
-            } else if (!m_localMatchConfirmed) {
-                m_statusLabel.setText("Starting game...");
+            const bool sent = transport.send(
+                reinterpret_cast<const uint8_t*>(&m_pendingStart),
+                sizeof(m_pendingStart));
+            if (!m_pairCodeVisible) {
+                m_statusLabel.setText(sent ? "Waiting for opponent..." : "Game start failed");
             }
             m_lastStartSendTime = now;
         }
 
     } else if (m_state == LobbyState::Joining) {
+        // Expire before sending another ACK or accepting a late heartbeat.
+        if (now - m_stateStartTime > 60000) {
+            m_menuModal.hide();
+            cancelPairing();
+            m_statusLabel.setText("Joining timed out.");
+            m_menuModal.setMessage("Joining timed out.");
+            return;
+        }
+
         uint8_t buf[NET_PACKET_MAX_SIZE];
         uint8_t mac[6];
         while (transport.hasReceived()) {
             const uint8_t len = transport.receive(buf, sizeof(buf), mac);
             if (len == 0) break;
+
+            if (m_connecting && m_localMatchConfirmed) {
+                if (len == sizeof(HeartbeatMsg) && transport.isPeerMac(mac) &&
+                    sessionPacketTagMatches(buf, len, m_macKey)) {
+                    HeartbeatMsg ready;
+                    memcpy(&ready, buf, sizeof(ready));
+                    if (isValidGameHeader(ready.header, NetMsgType::Heartbeat,
+                                          m_gameId, m_sessionId) &&
+                        isValidColorValue(ready.activeColor)) {
+                        // The host may already have moved. Its unacknowledged
+                        // move stays in the reliable stream until applied.
+                        onPaired();
+                        return;
+                    }
+                }
+                continue;
+            }
 
             if (len == sizeof(DiscoveryMsg) &&
                 static_cast<NetMsgType>(buf[0]) == NetMsgType::Discovery) {
@@ -1762,8 +1819,10 @@ void LobbyScene::onTick(uint32_t /*dt_ms*/) {
 
         // AcceptGame is retried until a tagged GameStart shows the pair code.
         // A successful radio callback alone is not acknowledgement.
-        if (m_connecting && !m_pairCodeVisible &&
-            now - m_lastAcceptSendTime > 250) {
+        if (m_connecting && m_localMatchConfirmed) {
+            if (now - m_lastStartSendTime > 200) sendStartAck();
+        } else if (m_connecting && !m_pairCodeVisible &&
+                   now - m_lastAcceptSendTime > 250) {
             sendPendingAccept();
         }
 
@@ -1793,13 +1852,6 @@ void LobbyScene::onTick(uint32_t /*dt_ms*/) {
                 rebuildHostList();
             }
         }
-
-        if (now - m_stateStartTime > 60000) {
-            m_menuModal.hide();
-            cancelPairing();
-            m_statusLabel.setText("Joining timed out.");
-            m_menuModal.setMessage("Joining timed out.");
-        }
     }
 }
 
@@ -1823,15 +1875,30 @@ void LobbyScene::showPuzzleMenu() {
     m_statusBar.setRight("Esc=Back");
     m_titleLabel.setVisible(false);
 
-    PuzzleProgress progress;
-    PuzzleStorage::loadProgress(progress);
-
     m_menuModal.clearButtons();
     m_menuModal.setTitle("Puzzles");
-    m_menuModal.setEscapeCallback([this]() {
+    auto back = [this]() {
         m_menuModal.hide();
         showMenu();
-    });
+    };
+    m_menuModal.setEscapeCallback(back);
+
+    // A solve may still be in RAM if the player left a failed save dialog.
+    // Build every category from one snapshot, only after the retry succeeds.
+    PuzzleProgress progress{};
+    const bool saved = m_chessScene->flushPuzzleProgress();
+    const auto status = saved ? PuzzleStorage::loadProgress(progress)
+                              : PuzzleStorage::LoadStatus::IoError;
+    if (status != PuzzleStorage::LoadStatus::Loaded &&
+        status != PuzzleStorage::LoadStatus::Missing) {
+        m_menuModal.setMessage(saved ? "Puzzle progress unavailable. Data preserved."
+                                     : "Progress not saved. Retry before powering off.");
+        m_menuModal.addButton("Retry", [this]() { showPuzzleMenu(); });
+        m_menuModal.addButton("Back", back);
+        m_menuModal.show();
+        focusChain().focusWidget(&m_menuModal);
+        return;
+    }
 
     char msgBuf[32];
     uint16_t total = puzzleCount();
@@ -1840,20 +1907,17 @@ void LobbyScene::showPuzzleMenu() {
     m_menuModal.setMessage(msgBuf);
 
     // Next unsolved
-    m_menuModal.addButton("Next", [this]() {
-        m_menuModal.hide();
-        PuzzleProgress prog;
-        PuzzleStorage::loadProgress(prog);
-        uint16_t total = puzzleCount();
-        for (uint16_t i = 0; i < total; i++) {
-            if (!PuzzleStorage::isPuzzleCompleted(prog, (uint8_t)i)) {
-                startPuzzle((uint8_t)i);
-                return;
-            }
-        }
-        // All solved — start from 0
-        if (total > 0) startPuzzle(0);
-    });
+    uint16_t next = 0;
+    while (next < total && PuzzleStorage::isPuzzleCompleted(progress, (uint8_t)next)) ++next;
+    if (next == total) next = 0;
+    auto addPuzzle = [this](const char* label, uint16_t index) {
+        if (index >= puzzleCount()) return;
+        m_menuModal.addButton(label, [this, index]() {
+            m_menuModal.hide();
+            startPuzzle((uint8_t)index);
+        });
+    };
+    addPuzzle("Next", next);
 
     // Categories — only show types that have puzzles
     uint16_t m1Count = puzzleCountByType(PuzzleType::MateIn1);
@@ -1863,41 +1927,19 @@ void LobbyScene::showPuzzleMenu() {
     if (m1Count > 0) {
         char m1Buf[16];
         snprintf(m1Buf, sizeof(m1Buf), "Mate1 (%d)", m1Count);
-        m_menuModal.addButton(m1Buf, [this]() {
-            m_menuModal.hide();
-            PuzzleProgress prog;
-            PuzzleStorage::loadProgress(prog);
-            uint16_t idx = firstUnsolvedPuzzleIndex(PuzzleType::MateIn1, prog);
-            if (idx != 0xFFFF) startPuzzle((uint8_t)idx);
-        });
+        addPuzzle(m1Buf, firstUnsolvedPuzzleIndex(PuzzleType::MateIn1, progress));
     }
     if (m2Count > 0) {
         char m2Buf[16];
         snprintf(m2Buf, sizeof(m2Buf), "Mate2 (%d)", m2Count);
-        m_menuModal.addButton(m2Buf, [this]() {
-            m_menuModal.hide();
-            PuzzleProgress prog;
-            PuzzleStorage::loadProgress(prog);
-            uint16_t idx = firstUnsolvedPuzzleIndex(PuzzleType::MateIn2, prog);
-            if (idx != 0xFFFF) startPuzzle((uint8_t)idx);
-        });
+        addPuzzle(m2Buf, firstUnsolvedPuzzleIndex(PuzzleType::MateIn2, progress));
     }
     if (tCount > 0) {
         char tBuf[16];
         snprintf(tBuf, sizeof(tBuf), "Tactic (%d)", tCount);
-        m_menuModal.addButton(tBuf, [this]() {
-            m_menuModal.hide();
-            PuzzleProgress prog;
-            PuzzleStorage::loadProgress(prog);
-            uint16_t idx = firstUnsolvedPuzzleIndex(PuzzleType::Tactic, prog);
-            if (idx != 0xFFFF) startPuzzle((uint8_t)idx);
-        });
+        addPuzzle(tBuf, firstUnsolvedPuzzleIndex(PuzzleType::Tactic, progress));
     }
-    m_menuModal.addButton("Back", [this]() {
-        m_menuModal.hide();
-        showMenu();
-    });
-
+    m_menuModal.addButton("Back", back);
     m_menuModal.show();
     focusChain().focusWidget(&m_menuModal);
 }

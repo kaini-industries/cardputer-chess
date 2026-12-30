@@ -20,6 +20,11 @@
 #include "chess_storage_codec.h"
 #include "nvs_blob_store.h"
 
+namespace NvsBlobStore {
+extern std::map<std::string, std::vector<uint8_t>> db;
+extern bool failRead, failWrite, failErase;
+}
+
 void key(ChessScene& scene, uint8_t value) {
     InputEvent event; event.type = EventType::KeyDown; event.key = value;
     scene.routeInput(event);
@@ -166,6 +171,7 @@ void legacyResume() {
     ChessScene restored; restored.setup(); CHECK(restored.loadSavedGame());
     CHECK(restored.m_history[0].movedPiece.type == PieceType::Pawn);
     CHECK(ChessStorage::probe().sourceVersion == ChessStorageCodec::CURRENT_VERSION);
+    restored.onEnter();
     restored.undoLastMove(); CHECK(restored.m_board.at(4,1).type == PieceType::Pawn);
 }
 void timeout() {
@@ -297,6 +303,7 @@ void runningClock() {
 }
 
 extern std::vector<std::vector<uint8_t>> auditSent, auditIncoming;
+extern bool failNextSend;
 
 const uint8_t kAliceSecret[32] = {
     0x77, 0x07, 0x6d, 0x0a, 0x73, 0x18, 0xa5, 0x7d, 0x3c, 0x16, 0xc1,
@@ -501,9 +508,21 @@ void onlineQuitResignation() {
     scene.m_board.setSideToMove(PieceColor::Black);
     scene.quitUnfinishedOnlineGame();
     CHECK(scene.m_localColor == PieceColor::White);
-    CHECK(scene.m_resultOutcome == GameOutcome::BlackWin);
-    CHECK(scene.m_termination == TerminationReason::Resignation);
-    CHECK(scene.m_terminalJournaled || scene.m_resultRecorded);
+    CHECK(scene.m_resultOutcome == GameOutcome::None);
+    CHECK(!scene.m_terminalJournaled && !scene.m_resultRecorded);
+    CHECK(scene.m_resignationPending && scene.m_hasQueuedControl);
+    CHECK(scene.m_pendingControl.control == NetControlType::DrawAccept);
+    // Only an explicit rejection allows reuse of an unconsumed event ID.
+    ControlAckMsg ack;
+    ack.header.gameId = scene.m_networkGameId;
+    ack.header.sessionId = scene.m_sessionId;
+    ack.eventId = 7;
+    ack.control = NetControlType::DrawAccept;
+    ack.status = NetAckStatus::Rejected;
+    ack.boardHash = ChessZobrist::hash(scene.m_board);
+    stampSessionPacket(&ack, sizeof(ack), macKey);
+    injectPacket(&ack, sizeof(ack));
+    scene.pollNetwork();
     CHECK(sentTagged(NetMsgType::ControlMsg, sizeof(ControlNetMsg), macKey));
     bool resignation = false;
     for (const auto& packet : auditSent) {
@@ -607,6 +626,25 @@ void pairCodeGatesStart() {
         CHECK(!sentTagged(NetMsgType::GameStartAck, sizeof(GameStartAckMsg), macKey));
         pressModalButton(lobby.m_menuModal, "Match");
         CHECK(sentTagged(NetMsgType::GameStartAck, sizeof(GameStartAckMsg), macKey));
+        CHECK(lobby.m_state == LobbyScene::LobbyState::Joining);
+        CHECK(chess.m_netMode == ChessScene::NetworkMode::Local);
+        auditSent.clear();
+        auditNow += 4100;
+        injectPacket(&good, sizeof(good));
+        lobby.onTick(4100);
+        CHECK(sentTagged(NetMsgType::GameStartAck, sizeof(GameStartAckMsg), macKey));
+        CHECK(!lobby.m_pairCodeVisible && !chess.m_clock.hasStarted());
+        HeartbeatMsg ready;
+        ready.header.gameId = good.header.gameId;
+        ready.header.sessionId = good.header.sessionId + 1;
+        stampSessionPacket(&ready, sizeof(ready), macKey);
+        injectPacket(&ready, sizeof(ready));
+        lobby.onTick(0);
+        CHECK(lobby.m_state == LobbyScene::LobbyState::Joining);
+        ready.header.sessionId = good.header.sessionId;
+        stampSessionPacket(&ready, sizeof(ready), macKey);
+        injectPacket(&ready, sizeof(ready));
+        lobby.onTick(0);
         CHECK(lobby.m_state == LobbyScene::LobbyState::Paired);
         CHECK(chess.m_netMode == ChessScene::NetworkMode::Online);
         CHECK(std::memcmp(chess.m_macKey, macKey, sizeof(macKey)) == 0);
@@ -632,8 +670,15 @@ void pairCodeGatesStart() {
     drainScenes();
 }
 
+#include "wireless.inc"
+#include "turn_cases.inc"
+#include "storage_cases.inc"
+
 int main() {
+    StorageTests::run();
+    TurnTests::run();
     keyboard(); canvas(); puzzle(); puzzleCategory(); castling(); legacyResume(); timeout(); longGame(); runningClock();
     authenticatedPackets(); resignationAuthentication(); remoteClockBound(); onlineQuitResignation(); pairCodeGatesStart();
+    wireless::regressions();
     std::puts("Scene regressions passed (keyboard, clipping, puzzles, puzzle categories, Chess960, legacy resume, local/remote timeout, 260-ply game and repetition, running clock save, bad tags, resignation, clock bounds, online quit, pair code).");
 }

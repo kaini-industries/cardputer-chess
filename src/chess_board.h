@@ -29,6 +29,15 @@ public:
     bool canCastleKS(PieceColor c) const;
     bool canCastleQS(PieceColor c) const;
 
+    // Classify a legal move on the pre-move board. In Chess960 the king
+    // may castle onto its rook or remain on its own starting square.
+    bool isCapture(const Move& move) const {
+        if (move.isCastle) return false;
+        if (move.isEnPassant) return true;
+        const Piece target = at(move.to.col, move.to.row);
+        return !target.empty() && target.color != m_sideToMove;
+    }
+
     // Execute a move. Returns a record for undoing it.
     MoveRecord makeMove(const Move& move);
 

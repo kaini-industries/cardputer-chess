@@ -56,6 +56,14 @@ def _files_identical(first, second):
     return os.path.getsize(first) == os.path.getsize(second) and _sha256(first) == _sha256(second)
 
 
+def _check_application_version(application, tag_candidate):
+    # The lobby stores this literal as its version label. Reject a stale
+    # application before creating versioned copies or firmware.bin aliases.
+    with open(application, "rb") as image:
+        if tag_candidate.encode("ascii") + b"\x00" not in image.read():
+            _fail("application is missing the expected version label " + tag_candidate)
+
+
 def _copy_file(source, destination):
     os.makedirs(os.path.dirname(destination), exist_ok=True)
     temporary = destination + ".tmp"
@@ -365,6 +373,7 @@ def build_release_artifacts(source, target, env):
     for path, label in required:
         _require_file(path, label)
 
+    _check_application_version(application, tag_candidate)
     partitions = _load_partitions(partition_csv)
     ota_data, app_partition = _validate_partition_layout(partitions, configured_flash_size)
     protocol_version = _network_protocol_version(project_dir)

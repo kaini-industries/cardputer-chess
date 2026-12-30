@@ -9,11 +9,11 @@
 #include "M5Cardputer.h"
 #include "nvs_blob_store.h"
 #include "esp_now_transport.h"
-#include "puzzle_storage.h"
 
 uint32_t auditNow = 1000;
 MockCardputer M5Cardputer;
 std::vector<std::vector<uint8_t>> auditSent, auditIncoming;
+bool failNextSend = false;
 
 namespace CardGFX { namespace HAL {
 bool init(uint8_t, uint8_t) { return true; }
@@ -26,8 +26,10 @@ void* driverHandle() { return nullptr; }
 
 namespace NvsBlobStore {
 std::map<std::string, std::vector<uint8_t>> db;
+bool failRead = false, failWrite = false, failErase = false;
 Blob::~Blob() { delete[] data; }
 ReadStatus read(const char* ns, const char* key, size_t max, Blob& blob) {
+    if (failRead) return ReadStatus::IoError;
     auto entry = db.find(std::string(ns) + "/" + key);
     if (entry == db.end()) return ReadStatus::Missing;
     if (entry->second.size() > max) return ReadStatus::TooLarge;
@@ -38,28 +40,14 @@ ReadStatus read(const char* ns, const char* key, size_t max, Blob& blob) {
     return ReadStatus::Ok;
 }
 bool write(const char* ns, const char* key, const uint8_t* data, size_t size) {
+    if (failWrite) return false;
     db[std::string(ns) + "/" + key] = std::vector<uint8_t>(data, data + size);
     return true;
 }
 bool erase(const char* ns, const char* key) {
+    if (failErase) return false;
     db.erase(std::string(ns) + "/" + key);
     return true;
-}
-}
-
-namespace PuzzleStorage {
-void loadProgress(PuzzleProgress& progress) { progress = PuzzleProgress{}; }
-void saveProgress(const PuzzleProgress&) {}
-bool isPuzzleCompleted(const PuzzleProgress& progress, uint8_t index) {
-    return progress.completed[index / 8] & (1 << (index % 8));
-}
-void markPuzzleCompleted(PuzzleProgress& progress, uint8_t index) {
-    progress.completed[index / 8] |= 1 << (index % 8);
-}
-uint16_t completedCount(const PuzzleProgress& progress, uint16_t count) {
-    uint16_t completed = 0;
-    for (uint16_t i = 0; i < count; ++i) completed += isPuzzleCompleted(progress, i);
-    return completed;
 }
 }
 
@@ -76,6 +64,10 @@ bool EspNowTransport::addPeer(const uint8_t mac[6]) {
     return true;
 }
 bool EspNowTransport::send(const uint8_t* data, uint8_t size) {
+    if (failNextSend) {
+        failNextSend = false;
+        return false;
+    }
     auditSent.emplace_back(data, data + size);
     return true;
 }

@@ -6,7 +6,7 @@ A chess game for the M5Stack Cardputer Advance featuring local pass-and-play, AI
 
 ## Development Status
 
-The v0.21.0 release authenticates ESP-NOW sessions. Both devices show a 6-digit pair code, and every session packet carries a truncated HMAC. v0.20.0 peers are rejected, so both Cardputers must upgrade together. Timed local and AI games save the running clock at least every five seconds, two knights versus a lone king are a draw, and puzzle categories open the first unsolved puzzle of that type. Full premoves, complete-game replay archives, and a win celebration remain intentionally deferred as larger enhancements.
+The current v0.21.0 source authenticates ESP-NOW sessions. Both devices show a 6-digit pair code, and every session packet carries a truncated HMAC. v0.20.0 peers are rejected, so both Cardputers must upgrade together. Timed local and AI games save the running clock at least every five seconds, two knights versus a lone king are a draw, and puzzle categories open the first unsolved puzzle of that type. Full premoves, complete-game replay archives, and a win celebration remain intentionally deferred as larger enhancements.
 
 ## Features
 
@@ -73,7 +73,9 @@ Castling in Chess960 follows the standard "king ends on c1/g1" convention regard
 | **5+3** (Blitz) | 5 minutes | +3 seconds per move |
 | **10+0** (Rapid) | 10 minutes | None |
 
-Clocks use conventional chess behavior: White's clock starts when the board is ready; completing a move stops the mover's clock, applies the increment, and starts the opponent's clock. Black's clock therefore starts only after White completes the first move. When a player's time runs out, they lose on time. Timer state is included in saved games.
+White's clock starts when the board is ready. Completing a move stops the mover's clock, adds the increment and starts the opponent's clock. A player who runs out of time loses unless the opponent lacks mating material. Saved games include the clock state.
+
+In timed pass-and-play, the board flips as soon as you move. Your opponent can move the cursor or select a piece immediately, even during the slide. With 250 ms or less left, the slide is skipped. The computer starts its timed turn without waiting for an animation and reserves time to play its move.
 
 In online games, each device is authoritative for its local player's clock. Moves carry the mover's post-increment time, while heartbeats correct the active remote clock.
 
@@ -117,7 +119,11 @@ In multi-move puzzles (mate-in-2, tactics), the opponent's response is auto-play
 
 ESP-NOW is a connectionless WiFi peer-to-peer protocol — no router or network setup needed. Both devices just need to be within WiFi range (~30m indoors). Pairing times out after 60 seconds.
 
-The host broadcasts a discovery message every 500ms. Discovery and accept packets carry public keys, and both devices show a 6-digit pair code before the game starts. Joiners see the host's profile name, MAC suffix, variant, and time control. Pairing requests are retried until that code is showing, and the host keeps retransmitting the game-start packet until both players confirm the code or the 60-second pairing timeout cancels it. During play, protocol-v7 packets are bound to a nonzero game and session ID, filtered to the selected peer MAC, sequence checked, acknowledged, and protected against stale or divergent board state with position epochs and hashes. Session packets carry a truncated HMAC. Clock heartbeats, draw responses, acknowledged time gifts, and terminal results also use session-scoped validation and retry handling. Resignation is an authenticated GameEnd.
+The host broadcasts every 500 ms. The joiner sees the host's profile name, MAC suffix, variant and time control. Compare the six digits on both screens before choosing **Match**. The host starts White's clock after both players confirm. The joiner waits for the host's first game heartbeat before entering play. Canceling or timing out before the game starts leaves player statistics unchanged.
+
+During play, each protocol-v7 packet carries a game and session ID and a truncated HMAC. Both devices check the selected peer, move order and board state. After a dropped link, choose **Wait** to reconnect. Pending moves are retried automatically, and a resignation waits behind earlier actions such as a time gift.
+
+**Quit** requests a resignation. The device records the loss after confirmation. If both players resign at once, the player whose turn it was resigns first. Leaving before confirmation can leave the result unscored on your device.
 
 Both devices must run a protocol-v7 build with matching draw rules. Older versions, including v6, are rejected.
 
@@ -149,7 +155,7 @@ Both devices must run a protocol-v7 build with matching draw rules. Older versio
 
 After selecting a piece, directional controls jump between its legal destination squares instead of stepping through every board cell. **Space** cycles the same unique destinations in display order. Press **Esc**, **Delete**, or **Backspace** to return the cursor to the selected piece and cancel the selection.
 
-The Leave Game dialog warns before returning to the lobby; confirming **Menu** discards the current saved game.
+The Leave Game dialog keeps the clock running. In a timed AI game the computer can still move, which starts your clock. **Stay** returns to play. **Menu** discards the saved game. If the discard fails, you can retry or return to play.
 
 ### In Review Mode
 
@@ -187,32 +193,23 @@ The side-button **Esc** shortcut returns directly to the lobby from a game-over 
 
 ## Installation
 
-Release binaries target the **M5Stack Cardputer Advance with 8 MB flash**. A
-release build stages the files below in
-`release/cardputer-chess-0.20.0/`; the same files are attached to the GitHub
-release.
+Use the assets from a single GitHub release for the **M5Stack Cardputer Advance with 8 MB flash**. The examples below use version `0.21.0`. Match the filenames to the release you downloaded. A local build stages the same set in `release/cardputer-chess-0.21.0/`.
 
-### M5 Burner (easiest)
+### M5Burner
 
-1. Open [M5Burner](https://docs.m5stack.com/en/download) and filter by **Cardputer**
-2. Find **Cardputer ADV Chess** and click **Burn**
-
-M5Burner performs a factory-style installation using
-`cardputer-chess-0.20.0-m5-burner.bin` at offset `0x0000`. Treat this as a
-clean install: an erase performed by M5Burner or before manual factory flashing
-removes saved games, profiles, results, puzzle progress, and settings.
+The factory image is compatible with [M5Burner](https://docs.m5stack.com/en/download). The separate catalog listing has not been verified for this version. Check the listed version and image hash before using it, or flash the verified release file manually. Erasing flash removes saved games, profiles, results, puzzle progress and settings.
 
 ### Release Artifacts
 
 | File | Use |
 |------|-----|
-| `cardputer-chess-0.20.0-m5-burner.bin` | Complete factory image for M5Burner or manual flashing at `0x0000`. It contains the bootloader, partition table, OTA selector, and application. |
-| `cardputer-chess-0.20.0-app.bin` | Application-only update. Flash at `0x10000`; do not flash it at `0x0000`. It preserves NVS profiles, saved games, and other data when upgrading from a compatible partition layout. |
-| `firmware.bin` | Compatibility alias of the application-only image. It also belongs at `0x10000`, not `0x0000`. |
-| `cardputer-chess-0.20.0-cardputer-advance-flash-bundle.zip` | Advanced/manual recovery bundle containing the individual flash components, a flashing guide, and the versioned application image. |
+| `cardputer-chess-0.21.0-m5-burner.bin` | Complete factory image for M5Burner or manual flashing at `0x0000`. It contains the bootloader, partition table, OTA selector, and application. |
+| `cardputer-chess-0.21.0-app.bin` | Application-only update. Flash only at `0x10000`. It preserves NVS profiles, saved games, and other data when upgrading from a compatible partition layout. |
+| `firmware.bin` | Compatibility alias of the application-only image. Flash only at `0x10000`. |
+| `cardputer-chess-0.21.0-cardputer-advance-flash-bundle.zip` | Advanced/manual recovery bundle containing the individual flash components, a flashing guide, and the versioned application image. |
 | `release-manifest.json` | Machine-readable version, source commit, target, protocol, flash layout, component sizes, build-tool versions, and SHA-256 hashes. |
 | `SHA256SUMS` | Checksums for verifying every downloadable release artifact. |
-| `cardputer-chess-0.20.0-debug.zip` | ELF and map files for crash diagnosis; this is not an installable firmware image. |
+| `cardputer-chess-0.21.0-debug.zip` | ELF and map files for crash diagnosis only. |
 
 Verify a download before flashing:
 
@@ -227,7 +224,7 @@ The complete image and manual flash bundle use these Cardputer Advance offsets:
 | `0x0000` | `bootloader.bin` |
 | `0x8000` | `partitions.bin` |
 | `0xE000` | `boot_app0.bin` (initial OTA selector data) |
-| `0x10000` | `cardputer-chess-0.20.0-app.bin` |
+| `0x10000` | `cardputer-chess-0.21.0-app.bin` |
 
 For a clean manual factory installation, erase the device and write the
 complete image at `0x0000`:
@@ -235,7 +232,7 @@ complete image at `0x0000`:
 ```bash
 esptool.py --chip esp32s3 erase_flash
 esptool.py --chip esp32s3 write_flash --flash_mode dio --flash_size 8MB \
-  0x0000 cardputer-chess-0.20.0-m5-burner.bin
+  0x0000 cardputer-chess-0.21.0-m5-burner.bin
 ```
 
 To update only the application while retaining compatible saved data, skip the
@@ -243,7 +240,7 @@ erase and write the app image at `0x10000`:
 
 ```bash
 esptool.py --chip esp32s3 write_flash --flash_mode dio --flash_size 8MB \
-  0x10000 cardputer-chess-0.20.0-app.bin
+  0x10000 cardputer-chess-0.21.0-app.bin
 ```
 
 Do not exchange those offsets: a complete image only belongs at `0x0000`, and
@@ -251,9 +248,18 @@ an app-only image only belongs at `0x10000`.
 
 ### Build from Source
 
-**Prerequisites:** [PlatformIO](https://platformio.org/) (CLI or VSCode extension) and an M5Stack Cardputer Advance.
+CI uses Python 3.11 and [PlatformIO](https://platformio.org/) Core 6.1.18. Python 3.14 can fail during dependency resolution. Use an isolated environment outside the checkout. A Cardputer Advance is needed only for upload and device testing.
 
 ```bash
+python3.11 -m venv "$HOME/.venvs/cardputer-chess"
+source "$HOME/.venvs/cardputer-chess/bin/activate"
+python -m pip install platformio==6.1.18
+
+# Run offline release tests, native tests and host sanitizer regressions
+python3 test/release_regressions/run.py
+pio test -e native
+python3 test/host_regressions/run.py
+
 # Build
 pio run -e cardputer-adv
 
@@ -265,7 +271,9 @@ pio device monitor
 ```
 
 The build generates the complete, app-only, compatibility, flash-bundle,
-debug, manifest, and checksum artifacts described above. See
+debug, manifest, and checksum artifacts described above. The generated
+`bin/cardputer-adv/firmware.bin` is a local compatibility copy. Use the
+versioned release directory and its checksums for distribution. See
 [`docs/RELEASE_CHECKLIST.md`](docs/RELEASE_CHECKLIST.md) for the release and
 hardware-validation gates.
 

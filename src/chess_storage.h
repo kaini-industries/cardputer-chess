@@ -59,6 +59,8 @@ bool hasSave();
 // Idempotent erase. clearIfGameId refuses to delete a legacy, corrupt, future,
 // or a different game.
 bool clearSave();
+enum class ClearStatus : uint8_t { Cleared, Missing, DifferentGame, Unavailable };
+ClearStatus clearGame(uint32_t expectedGameId);
 bool clearIfGameId(uint32_t expectedGameId);
 
 } // namespace ChessStorage

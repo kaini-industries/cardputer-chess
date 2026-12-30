@@ -62,6 +62,50 @@ void ordering() {
         CHECK(matches == 1);
     }
 }
+void captureClassification() {
+    int startingCastles = 0;
+    for (uint16_t index = 0; index < 960; ++index) {
+        ChessBoard board;
+        board.setVariant(ChessVariant::Chess960);
+        board.setPositionIndex(index);
+        board.reset();
+        MoveList moves;
+        ChessRules::generateLegal(board, moves);
+        for (uint16_t i = 0; i < moves.count; ++i) {
+            const Move& m = moves.moves[i];
+            if (!m.isCastle) continue;
+            ++startingCastles;
+            CHECK(!board.isCapture(m));
+            CHECK(scoreMoveForOrdering(m, board) == 0);
+            auto rec = board.makeMove(m);
+            CHECK(rec.captured.empty());
+            board.unmakeMove(rec);
+        }
+    }
+    CHECK(startingCastles == 162);
+    // A stationary king, a stationary rook and orthodox castling.
+    for (uint8_t kingCol : {6, 4}) {
+        for (uint8_t rookCol : {5, 7}) {
+            if (rookCol <= kingCol) continue;
+            auto b = position("4k3/8/8/8/8/8/8/8 w");
+            b.set(kingCol, 0, Piece(PieceType::King, PieceColor::White));
+            b.set(rookCol, 0, Piece(PieceType::Rook, PieceColor::White));
+            b.setInitialColumns(kingCol, rookCol, 0);
+            b.setCastleRights(CastleRights::WhiteKing);
+            const Move castle{{kingCol,0}, {6,0}, PieceType::None, true};
+            MoveList legal;
+            ChessRules::generateLegal(b, legal);
+            CHECK(legal.contains(castle));
+            CHECK(!b.isCapture(castle) && scoreMoveForOrdering(castle, b) == 0);
+        }
+    }
+    auto b = position("4k3/8/5p2/3pP3/8/8/8/4K3 w");
+    b.setEnPassantTarget({3,5});
+    const Move ep{{4,4}, {3,5}, PieceType::None, false, true};
+    const Move capture{{4,4}, {5,5}};
+    CHECK(b.isCapture(ep) && scoreMoveForOrdering(ep, b) > 0);
+    CHECK(b.isCapture(capture) && scoreMoveForOrdering(capture, b) > 0);
+}
 void abortedSearches();
 void horizon() {
     s_searchAborted = false;
@@ -232,7 +276,7 @@ void material() {
     CHECK(!ChessRules::hasInsufficientMatingMaterial(position("7k/7p/8/8/8/8/1B6/K7 w"), white));
 }
 int main() {
-    ordering(); horizon(); repetition(); material();
+    ordering(); captureClassification(); horizon(); repetition(); material();
     ChessBoard initial;
     CHECK(perft(initial, 4) == 197281);
     std::puts("Engine regressions passed (ordering, horizon, repetition, material, perft).");

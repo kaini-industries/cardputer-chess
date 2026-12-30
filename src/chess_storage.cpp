@@ -179,15 +179,21 @@ bool clearSave() {
     return NvsBlobStore::erase(NVS_NAMESPACE, NVS_KEY);
 }
 
+ClearStatus clearGame(uint32_t expectedGameId) {
+    const LoadResult result = probe();
+    if (result.status == LoadStatus::Missing) return ClearStatus::Missing;
+    if (result.status != LoadStatus::Loaded) return ClearStatus::Unavailable;
+    if (expectedGameId == 0 || !result.participantsEmbedded ||
+        result.gameId != expectedGameId) {
+        return ClearStatus::DifferentGame;
+    }
+    return clearSave() ? ClearStatus::Cleared : ClearStatus::Unavailable;
+}
+
 bool clearIfGameId(uint32_t expectedGameId) {
     if (expectedGameId == 0) return false;
-    const LoadResult result = probe();
-    if (result.status == LoadStatus::Missing) return true;
-    if (result.status != LoadStatus::Loaded ||
-        !result.participantsEmbedded || result.gameId != expectedGameId) {
-        return false;
-    }
-    return clearSave();
+    const auto status = clearGame(expectedGameId);
+    return status == ClearStatus::Cleared || status == ClearStatus::Missing;
 }
 
 } // namespace ChessStorage

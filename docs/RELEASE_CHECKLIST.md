@@ -14,8 +14,14 @@ artifacts proposed for publication.
       `release-manifest.json`.
 - [ ] Confirm the intended ESP-NOW protocol version in code, the manifest, and
       release notes. Current source uses protocol v7.
-- [ ] Run the native ASan/UBSan suite and a clean `cardputer-adv` production
-      build. Save the CI run URL and complete logs.
+- [ ] Use the successful **Build and Release Firmware** push run for this
+      commit on `main` as the RC. It runs the offline release tests, native
+      and host ASan/UBSan suites, and a clean `cardputer-adv` production build.
+      Save the run URL, run ID, complete logs and the SHA-256 of `SHA256SUMS`
+      shown in the run summary.
+- [ ] Download the `cardputer-chess-X.Y.Z-cardputer-advance` artifact from
+      that run. Check `shasum -a 256 SHA256SUMS` against the recorded digest
+      and run `shasum -a 256 -c SHA256SUMS` in the extracted directory.
 - [ ] Confirm the app fits the `0x300000` app partition and every merged segment
       remains within the 8 MB flash layout.
 - [ ] Validate the complete image contains the expected ESP32-S3 segments at
@@ -23,8 +29,10 @@ artifacts proposed for publication.
 - [ ] Confirm `firmware.bin` is byte-identical to the versioned app image, and
       verify every entry in `SHA256SUMS` against the staged files.
 
-Create an RC such as `vX.Y.Z-rc.1`. Do not create the final tag until the exact
-RC artifacts pass the hardware gates below.
+The run ID, commit and checksum digest identify the RC. Keep the final
+`X.Y.Z` version embedded throughout testing. No separate RC tag is needed.
+Keep the GitHub Actions artifact available through promotion (30 days by
+default). If it expires, select a new build and repeat hardware approval.
 
 ## 2. Hardware Release Gates
 
@@ -38,8 +46,8 @@ date, and pass/fail evidence.
 - [ ] Device B: install the app-only image at `0x10000` over the previous stable
       release and confirm compatible profiles, results, saved games, puzzle
       progress, and settings survive.
-- [ ] Install once through M5Burner and confirm the downloaded image hash matches
-      the approved factory image.
+- [ ] For M5Burner testing, use the candidate factory image and verify its
+      hash. Check the public catalog separately after it has been updated.
 - [ ] Smoke-test Local, AI, puzzle, timed, save/resume, review, and game-over
       flows, including conventional first-move clock behavior.
 - [ ] With both devices on protocol v7, verify host discovery, displayed opponent
@@ -54,18 +62,25 @@ requires a new RC and a fresh pass of the affected gates.
 
 ## 3. Draft and Publish
 
-- [ ] Create the final `vX.Y.Z` tag at the approved commit without moving or
-      rebuilding from a different SHA.
-- [ ] Create a draft GitHub release and attach only the exact versioned factory
-      image, app image, `firmware.bin`, flash bundle, debug bundle, manifest, and
-      `SHA256SUMS` produced by the approved build.
+- [ ] After hardware approval, create the final `vX.Y.Z` tag at the approved
+      commit. Leave the tag and build artifacts unchanged.
+- [ ] On `main`, dispatch **Build and Release Firmware** with
+      `release_tag=vX.Y.Z`, `release_channel=draft`, `candidate_run_id` set to
+      the approved push run ID and `candidate_sha256` set to the recorded
+      64-character SHA-256 of `SHA256SUMS`. The `prerelease` channel is also
+      available if a public preview is intended. The `ci-only` channel does
+      a fresh test build of a tag and cannot promote it.
+- [ ] Confirm the promotion job verified the original run, tag commit,
+      manifest, checksum digest and complete asset set. It attaches the exact
+      seven approved files without rebuilding. Repeating the same dispatch
+      can finish a partial upload when existing assets match.
 - [ ] Download every draft asset, rerun checksum and image-layout validation,
       and compare the results with the RC evidence.
 - [ ] Add release notes covering notable changes, compatibility and protocol
       requirements, installation offsets, data-retention warnings, known issues,
       deferred work, test results, and the approved commit SHA.
 - [ ] Have a second person review the draft, evidence, filenames, version, and
-      install instructions; then publish without replacing any asset.
+      install instructions. Then publish without replacing any asset.
 - [ ] Update the M5Burner catalog with the same approved factory-image hash and
       metadata. Perform a fresh catalog installation before announcing it.
 

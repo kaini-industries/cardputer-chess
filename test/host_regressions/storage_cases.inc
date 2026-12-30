@@ -1,0 +1,290 @@
+// Exercise production storage adapters. Only the final NVS reads, writes and
+// erases are replaced by an in-memory device with controllable I/O failures.
+namespace StorageTests {
+using namespace NvsBlobStore;
+
+void solveAndReloadPuzzles() {
+    db.clear();
+    for (unsigned index = 0; index < puzzleCount(); ++index) {
+        ChessScene scene;
+        scene.setup();
+        scene.setPuzzleMode(index);
+        scene.onEnter();
+        CHECK(scene.m_puzzleMode);
+        for (int ply = 0; ply < scene.m_puzzleSolutionLen; ply += 2) {
+            CHECK(scene.m_puzzleSolutionStep == ply);
+            const Move hint = scene.m_puzzleSolution[ply];
+            play(scene, hint);
+            if (hint.promotion == PieceType::Queen) key(scene, Key::ENTER);
+            for (int frame = 0; frame < 36; ++frame) tick(scene, 33);
+        }
+        CHECK(scene.m_gameOverModal.isVisible());
+        PuzzleProgress restored{};
+        CHECK(PuzzleStorage::loadProgress(restored) == PuzzleStorage::LoadStatus::Loaded);
+        CHECK(PuzzleStorage::isPuzzleCompleted(restored, index));
+        CHECK(PuzzleStorage::completedCount(restored, puzzleCount()) == index + 1);
+    }
+}
+
+void puzzleProgress() {
+    db.clear();
+    PuzzleProgress original{};
+    CHECK(PuzzleStorage::loadProgress(original) == PuzzleStorage::LoadStatus::Missing);
+    for (int i = 0; i < 12; ++i) PuzzleStorage::markPuzzleCompleted(original, i);
+    CHECK(PuzzleStorage::saveProgress(original));
+    const auto bytes = db.at("chess/puzzles");
+    PuzzleProgress pending{};
+    failRead = true;
+    CHECK(PuzzleStorage::loadProgress(pending) == PuzzleStorage::LoadStatus::IoError);
+    PuzzleStorage::markPuzzleCompleted(pending, 12);
+    CHECK(!PuzzleStorage::saveProgress(pending) && db.at("chess/puzzles") == bytes);
+    failRead = false;
+    CHECK(PuzzleStorage::saveProgress(pending));
+    CHECK(PuzzleStorage::completedCount(pending, 18) == 13);
+
+    for (size_t length : {sizeof(PuzzleProgress) - 1, sizeof(PuzzleProgress) + 1}) {
+        const std::vector<uint8_t> incompatible(length, 0x55);
+        db["chess/puzzles"] = incompatible;
+        CHECK(PuzzleStorage::loadProgress(pending) == PuzzleStorage::LoadStatus::Incompatible);
+        CHECK(!PuzzleStorage::saveProgress(pending));
+        CHECK(db.at("chess/puzzles") == incompatible);
+        CHECK(PuzzleStorage::completedCount(pending, 18) == 13);
+    }
+
+    db.clear();
+    ChessScene scene;
+    LobbyScene lobby;
+    scene.setup();
+    lobby.setup(&scene);
+    CHECK(CardGFX::scenes().push(&lobby));
+    lobby.startPuzzle(0);
+    failWrite = true;
+    play(scene, scene.m_puzzleSolution[0]);
+    CHECK(scene.m_puzzleProgressPending);
+    CHECK(std::strstr(scene.m_gameOverModal.m_message, "not saved"));
+    CHECK(db.count("chess/puzzles") == 0);
+    pressModalButton(scene.m_gameOverModal, "Menu");
+    lobby.showPuzzleMenu();
+    CHECK(std::strstr(lobby.m_menuModal.m_message, "not saved"));
+    failWrite = false;
+    pressModalButton(lobby.m_menuModal, "Retry");
+    CHECK(!scene.m_puzzleProgressPending);
+    CHECK(std::strstr(lobby.m_menuModal.m_message, "Solved: 1/"));
+    pressModalButton(lobby.m_menuModal, "Next");
+    CHECK(scene.m_puzzleIndex == 1);
+    failRead = true;
+    play(scene, scene.m_puzzleSolution[0]);
+    CHECK(scene.m_puzzleProgressPending);
+    failRead = false;
+    pressModalButton(scene.m_gameOverModal, "Retry");
+    CHECK(!scene.m_puzzleProgressPending);
+    CHECK(PuzzleStorage::loadProgress(pending) == PuzzleStorage::LoadStatus::Loaded);
+    CHECK(PuzzleStorage::completedCount(pending, 18) == 2);
+    drainScenes();
+}
+
+void queuedInputAndConflict() {
+    db.clear();
+    ChessScene scene;
+    LobbyScene lobby;
+    scene.setup();
+    lobby.setup(&scene);
+    auto& stack = CardGFX::scenes();
+    CHECK(stack.push(&lobby));
+    lobby.m_localWhiteProfileIndex = 0;
+    lobby.startLocalGame(255);
+    CHECK(stack.active() == &scene);
+    for (const auto& move : {Move{{5,1},{5,2}}, Move{{4,6},{4,4}},
+                             Move{{6,1},{6,3}}, Move{{3,7},{7,3}}}) {
+        play(scene, move);
+        tick(scene, 300);
+    }
+    CHECK(scene.m_resultRecorded && scene.m_historyCount == 4);
+    CHECK(!ChessStorage::hasSave());
+    scene.undoLastMove();
+    CHECK(scene.m_historyCount == 4 && !scene.saveGameState());
+
+    // One Shift transition on held n and u can emit two uppercase key downs.
+    InputManager input;
+    input.init();
+    InputEvent event;
+    event.type = EventType::KeyDown;
+    event.key = 'N';
+    input.pushEvent(event);
+    event.key = 'U';
+    input.pushEvent(event);
+    Canvas screen;
+    CHECK(screen.create(SCREEN_W, SCREEN_H, false));
+    stack.processFrame(33, input, screen, Themes::Dark);
+    CHECK(stack.active() == &lobby && !input.hasEvents());
+    CHECK(!scene.saveGameState());
+    CHECK(!ChessStorage::hasSave() && scene.m_historyCount == 4);
+    CHECK(!lobby.m_resumeAvailable);
+
+    // A changed summary for this ID must fail before poisoning the journal.
+    GameSummary conflict = scene.m_terminalSummary;
+    conflict.plyCount += 2;
+    scene.m_resultRecorded = false;
+    scene.m_terminalJournaled = false;
+    scene.m_terminalSummary = conflict;
+    CHECK(!scene.recordCompletedGame());
+    CHECK(!scene.m_terminalJournaled && db.count("chess/result_journal") == 0);
+
+    // A prior firmware version could already have written that conflict.
+    const auto history = db.at("chess/profiles");
+    CHECK(ProfileStorage::savePendingResult(conflict) == ProfileStorage::PendingSaveStatus::Saved);
+    lobby.showMenu();
+    CHECK(!lobby.m_storageReady);
+    pressModalButton(lobby.m_menuModal, "Keep history");
+    pressModalButton(lobby.m_menuModal, "Cancel");
+    CHECK(db.count("chess/result_journal") == 1);
+    pressModalButton(lobby.m_menuModal, "Keep history");
+    pressModalButton(lobby.m_menuModal, "Discard");
+    CHECK(lobby.m_storageReady && !lobby.m_resumeAvailable);
+    CHECK(db.count("chess/result_journal") == 0 && db.at("chess/profiles") == history);
+    drainScenes();
+}
+
+void discardAndRetry() {
+    db.clear();
+    ChessScene scene;
+    LobbyScene lobby;
+    scene.setup();
+    lobby.setup(&scene);
+    CHECK(CardGFX::scenes().push(&lobby));
+    lobby.m_selectedTimeControl = TimeControl::Bullet1;
+    lobby.m_localWhiteProfileIndex = 0;
+    failWrite = true;
+    lobby.startLocalGame(255);
+    CHECK(scene.m_gameSaveDirty && !std::strcmp(scene.m_statusBar.m_right, "Save failed"));
+    tick(scene, 1050);
+    CHECK(scene.m_gameSaveDirty && !std::strcmp(scene.m_statusBar.m_right, "Save failed"));
+    failWrite = false;
+    tick(scene, 1050);
+    CHECK(!scene.m_gameSaveDirty && std::strcmp(scene.m_statusBar.m_right, "Save failed"));
+    CHECK(ChessStorage::hasSave());
+    CHECK(ChessStorage::clearGame(scene.m_participants.gameId ^ 1u) ==
+          ChessStorage::ClearStatus::DifferentGame);
+    CHECK(ChessStorage::hasSave());
+    failErase = true;
+    for (const char* button : {"Stay", "Retry"}) {
+        key(scene, 'n');
+        pressModalButton(scene.m_exitModal, "Menu");
+        CHECK(CardGFX::scenes().active() == &scene && scene.m_exitModal.isVisible());
+        CHECK(std::strstr(scene.m_exitModal.m_message, "Could not discard"));
+        CHECK(ChessStorage::hasSave());
+        if (!std::strcmp(button, "Retry")) failErase = false;
+        pressModalButton(scene.m_exitModal, button);
+    }
+    CHECK(CardGFX::scenes().active() == &lobby && !lobby.m_resumeAvailable);
+    CHECK(ChessStorage::clearGame(scene.m_participants.gameId) ==
+          ChessStorage::ClearStatus::Missing);
+
+    // If the slot changed owners, even a scheduled autosave behind the
+    // informational modal must leave the other game's bytes untouched.
+    lobby.startLocalGame(255);
+    const auto unrelated = db.at("chess/game");
+    scene.m_participants.gameId ^= 1u;
+    key(scene, 'n');
+    pressModalButton(scene.m_exitModal, "Menu");
+    CHECK(std::strstr(scene.m_exitModal.m_message, "different game"));
+    tick(scene, 6000);
+    pressModalButton(scene.m_exitModal, "Menu");
+    CHECK(lobby.m_resumeAvailable && db.at("chess/game") == unrelated);
+    drainScenes();
+}
+
+void migrationAndHeading() {
+    db.clear();
+    ChessScene old;
+    old.setup();
+    ActiveGameParticipants players;
+    players.valid = true;
+    players.gameId = 112;
+    players.mode = GameMode::AI;
+    std::strcpy(players.whiteName, "Computer");
+    std::strcpy(players.blackName, "Player");
+    old.setParticipants(players);
+    old.setAIMode(AIDifficulty::Easy, PieceColor::White);
+    old.onEnter();
+    old.executeMove(Move{{4,1},{4,3}});
+    auto bytes = db.at("chess/game");
+    CHECK(bytes.size() == 151);
+    std::vector<uint8_t> legacy(bytes.begin(), bytes.begin() + 78);
+    legacy[0] = 1;
+    legacy.insert(legacy.end(), bytes.begin() + 131, bytes.begin() + 145);
+    db["chess/game"] = legacy;
+    ChessScene scene;
+    LobbyScene lobby;
+    scene.setup();
+    lobby.setup(&scene);
+    auto& stack = CardGFX::scenes();
+    CHECK(stack.push(&lobby));
+    failWrite = true;
+    pressModalButton(lobby.m_menuModal, "Resume");
+    CHECK(stack.active() == &lobby && !lobby.m_storageReady);
+    CHECK(scene.m_aiDifficulty == AIDifficulty::None && !scene.m_gameSaveDirty);
+    CHECK(scene.m_historyCount == 0 && scene.m_board.sideToMove() == PieceColor::White);
+    CHECK(db.at("chess/game") == legacy);
+    failWrite = false;
+    pressModalButton(lobby.m_menuModal, "Retry");
+    lobby.startPuzzle(0);
+    tick(scene, 50);
+    CHECK(!scene.m_aiThinking && scene.m_aiDifficulty == AIDifficulty::None);
+    key(scene, Key::ESCAPE);
+    lobby.m_localWhiteProfileIndex = 0;
+    lobby.startLocalGame(255);
+    pressModalButton(lobby.m_menuModal, "Replace");
+    tick(scene, 50);
+    tick(scene, 50);
+    CHECK(scene.m_historyCount == 0 && scene.m_aiDifficulty == AIDifficulty::None);
+    play(scene, Move{{4,1},{4,3}});
+    CHECK(!scene.m_gameSaveDirty && ChessStorage::hasSave());
+    stack.pop(); // Retain the Local game as on a reboot.
+    lobby.startPuzzle(0);
+    Canvas screen, reference;
+    CHECK(screen.create(SCREEN_W, SCREEN_H, false));
+    CHECK(reference.create(120, 10, false));
+    InputManager input;
+    input.init();
+    stack.processFrame(33, input, screen, Themes::Dark);
+    CHECK(!std::strcmp(scene.m_movesLabel.text(), "Puzzle"));
+    key(scene, Key::ESCAPE);
+    pressModalButton(lobby.m_menuModal, "Resume");
+    CHECK(stack.active() == &scene && !scene.m_puzzleMode);
+    CHECK(!std::strcmp(scene.m_movesLabel.text(), "Moves"));
+    stack.processFrame(33, input, screen, Themes::Dark);
+    scene.m_movesLabel.onDraw(reference, Themes::Dark);
+    for (int y = 0; y < reference.height(); ++y)
+        for (int x = 0; x < reference.width(); ++x)
+            CHECK(screen.getPixel(120 + x, 12 + y) == reference.getPixel(x, y));
+    stack.pop();
+    lobby.m_selectedDifficulty = AIDifficulty::Hard;
+    lobby.startAIGame(PieceColor::Black);
+    pressModalButton(lobby.m_menuModal, "Replace");
+    tick(scene, 50);
+    CHECK(scene.m_aiColor == PieceColor::Black && scene.m_aiDifficulty == AIDifficulty::Hard);
+    CHECK(!scene.m_aiThinking && scene.m_historyCount == 0);
+    stack.pop();
+    uint8_t macKey[32];
+    testMacKey(macKey);
+    prepareOnline(scene, PieceColor::Black, macKey);
+    CHECK(stack.push(&scene));
+    tick(scene, 50);
+    CHECK(!scene.m_aiThinking && scene.m_aiDifficulty == AIDifficulty::None);
+    CHECK(scene.m_netMode == ChessScene::NetworkMode::Online && !scene.m_puzzleMode);
+    CHECK(scene.m_historyCount == 0 && !scene.m_gameSaveDirty);
+    drainScenes();
+}
+
+void run() {
+    drainScenes();
+    solveAndReloadPuzzles();
+    puzzleProgress();
+    queuedInputAndConflict();
+    discardAndRetry();
+    migrationAndHeading();
+    db.clear();
+    std::puts("Storage regressions passed (puzzle retry, queued input, result recovery, failed saves and erases, migration, resume heading).");
+}
+} // namespace StorageTests

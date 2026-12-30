@@ -11,7 +11,7 @@ TEST = Path(__file__).resolve().parent
 COMMON = ["chess960", "chess_board", "chess_rules", "chess_zobrist", "chess_opening_book"]
 SCENE = COMMON + ["chess_ai", "chess_clock", "chess_scene", "chess_storage", "chess_storage_codec",
                   "cursor_navigation", "game_records", "lobby_scene", "net_crypto", "profile_storage",
-                  "profile_storage_codec", "puzzle_data"]
+                  "profile_storage_codec", "puzzle_data", "puzzle_storage"]
 UI = ["cardgfx", "cardgfx_canvas", "cardgfx_scene", "cardgfx_widget", "cardgfx_input", "cardgfx_layout"]
 compiler = shlex.split(os.environ.get("CXX", "clang++"))
 flags = ["-std=c++17", "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",

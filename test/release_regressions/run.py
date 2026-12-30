@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Offline release regressions. No network, publishing, or PlatformIO needed."""
+
+from configparser import ConfigParser
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT / ".github/scripts"))
+import promote_release as release
+
+CONFIG = ConfigParser(interpolation=None)
+CONFIG.read(ROOT / "platformio.ini")
+VERSION = CONFIG["env:cardputer-adv"]["custom_firmware_version"]
+TAG = f"v{VERSION}"
+COMMIT = "12345678" * 5
+BASE = f"cardputer-chess-{VERSION}"
+WORKFLOW = (ROOT / ".github/workflows/release.yml").read_text()
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class PackagingTests(unittest.TestCase):
+    def test_version_and_installation_agree(self):
+        installation = (ROOT / "README.md").read_text().split("## Installation", 1)[1]
+        versions = re.findall(r"cardputer-chess-([0-9]+\.[0-9]+\.[0-9]+)", installation)
+        self.assertEqual(set(versions), {VERSION})
+        self.assertIn("M5Burner", installation)
+        self.assertIn("has not been verified", installation)
+
+    def test_build_output_is_ignored(self):
+        alias = "bin/cardputer-adv/firmware.bin"
+        self.assertIn("/" + alias, (ROOT / ".gitignore").read_text().splitlines())
+        if (ROOT / ".git").exists():
+            tracked = subprocess.check_output(["git", "ls-files", "--", alias], cwd=ROOT)
+            self.assertFalse(tracked)
+
+    def test_stale_application_rejected_before_alias_creation(self):
+        packaging = runpy.run_path(str(ROOT / "post_build.py"),
+                                   init_globals={"Import": Mock(), "env": Mock()})
+        verify = packaging["_check_application_version"]
+        with tempfile.TemporaryDirectory() as folder:
+            app = Path(folder) / "firmware.bin"
+            app.write_bytes(b"image" + TAG.encode() + b"\0")
+            verify(app, TAG)
+            for content in [b"v0.0.0\0", TAG.encode() + b"0\0"]:
+                app.write_bytes(content)
+                with self.assertRaisesRegex(RuntimeError, "version label"):
+                    verify(app, TAG)
+
+    def test_workflow_separates_promotion_from_build(self):
+        build, promote = WORKFLOW.split("  attach-release-assets:")
+        self.assertIn("if: github.event_name != 'workflow_dispatch' || inputs.release_channel == 'ci-only'", build)
+        self.assertIn("GH_REPO: ${{ github.repository }}", promote)
+        self.assertIn("actions: read", promote)
+        self.assertIn("python3 .github/scripts/promote_release.py", promote)
+        self.assertNotIn("needs: build", promote)
+        self.assertNotIn("pio run", promote)
+
+
+class PromotionTests(unittest.TestCase):
+    def setUp(self):
+        self.run_info = {"event": "push", "head_branch": "main", "head_sha": COMMIT,
+                         "path": ".github/workflows/release.yml", "conclusion": "success"}
+        self.tag_ref = {"type": "commit", "sha": COMMIT}
+        self.manifest = {"firmware": {"version": VERSION, "tagCandidate": TAG,
+                                      "gitCommit": COMMIT}}
+        self.files = {
+            "release-manifest.json": json.dumps(self.manifest).encode(),
+            "firmware.bin": b"app", f"{BASE}-app.bin": b"app",
+            f"{BASE}-m5-burner.bin": b"factory", f"{BASE}-debug.zip": b"debug",
+            f"{BASE}-cardputer-advance-flash-bundle.zip": b"flash bundle",
+        }
+        self.signoff()
+        self.existing = []
+        self.created = []
+        self.uploaded = {}
+        environment = patch.dict(os.environ, GH_REPO="example/project")
+        environment.start()
+        self.addCleanup(environment.stop)
+        command = patch.object(release, "gh", self.gh)
+        command.start()
+        self.addCleanup(command.stop)
+
+    def signoff(self):
+        self.files["SHA256SUMS"] = "".join(
+            f"{sha(content)}  {name}\n" for name, content in self.files.items()
+            if name != "SHA256SUMS").encode()
+        self.approved = sha(self.files["SHA256SUMS"])
+
+    def gh(self, *args):
+        if args[0] == "api":
+            endpoint = args[1]
+            self.assertTrue(endpoint.startswith("repos/example/project/"))
+            if endpoint.endswith("/actions/runs/42"):
+                return json.dumps(self.run_info)
+            if endpoint.endswith("/git/ref/tags/" + TAG):
+                return json.dumps({"object": self.tag_ref})
+            if endpoint.endswith("/git/tags/tag-object"):
+                return json.dumps({"object": {"type": "commit", "sha": COMMIT}})
+            if endpoint.endswith("/releases?per_page=100"):
+                self.assertEqual(args[2:], ("--paginate", "--slurp"))
+                return json.dumps([[], self.existing])
+        if args[:2] == ("run", "download"):
+            self.assertEqual(args[2:6], ("42", "--name", f"{BASE}-cardputer-advance", "--dir"))
+            stage = Path(args[6])
+            self.assertFalse((stage / ".git").exists())
+            for name, data in self.files.items():
+                (stage / name).write_bytes(data)
+        elif args[:3] == ("release", "create", TAG):
+            self.assertIn("--verify-tag", args)
+            self.created.append(args)
+        elif args[:3] == ("release", "upload", TAG):
+            self.uploaded.update({Path(arg).name: Path(arg).read_bytes() for arg in args[3:]})
+        else:
+            self.fail(f"unexpected gh call: {args}")
+
+    def promote(self, channel="draft"):
+        release.promote(TAG, channel, "42", self.approved)
+
+    def reject(self):
+        with self.assertRaises(ValueError):
+            self.promote()
+        self.assertEqual((self.created, self.uploaded), ([], {}))
+
+    def test_new_draft_gets_the_exact_approved_files(self):
+        self.promote()
+        self.assertIn("--draft", self.created[0])
+        self.assertEqual(self.uploaded, self.files)
+
+    def test_prerelease_with_annotated_tag(self):
+        self.tag_ref = {"type": "tag", "sha": "tag-object"}
+        self.promote("prerelease")
+        self.assertIn("--prerelease", self.created[0])
+        self.assertEqual(self.uploaded, self.files)
+
+    def test_existing_draft_resumes_only_matching_partial_upload(self):
+        self.existing = [{"tag_name": TAG, "draft": True, "prerelease": False,
+                          "assets": [{"name": "firmware.bin", "digest": "sha256:" + sha(b"app")}]}]
+        self.promote()
+        self.assertFalse(self.created)
+        self.assertEqual(self.uploaded, {k: v for k, v in self.files.items() if k != "firmware.bin"})
+
+    def test_existing_release_or_conflicting_upload_is_untouched(self):
+        existing = {"tag_name": TAG, "draft": False, "prerelease": False, "assets": []}
+        self.existing = [existing]
+        self.reject()
+        existing.update(draft=True, assets=[{"name": "firmware.bin", "digest": "sha256:old"}])
+        self.reject()
+
+    def test_wrong_run_or_moved_tag(self):
+        for key, invalid in [("head_sha", "old"), ("event", "pull_request"),
+                             ("head_branch", "other"), ("path", "other.yml"),
+                             ("conclusion", "failure")]:
+            with self.subTest(key=key), patch.dict(self.run_info, {key: invalid}):
+                self.reject()
+
+    def test_bad_commit_or_version_even_with_consistent_checksums(self):
+        for field in ("gitCommit", "version", "tagCandidate"):
+            with self.subTest(field=field), patch.dict(self.manifest["firmware"], {field: "old"}):
+                self.files["release-manifest.json"] = json.dumps(self.manifest).encode()
+                self.signoff()
+                self.reject()
+
+    def test_changed_image_and_replaced_checksums(self):
+        self.files[f"{BASE}-app.bin"] = b"changed"
+        self.reject()
+        self.files["firmware.bin"] = b"changed"
+        approved = self.approved
+        self.signoff()
+        self.approved = approved
+        self.reject()
+
+    def test_incomplete_inventory_and_alias_mismatch(self):
+        self.files["firmware.bin"] = b"stale"
+        self.signoff()
+        self.reject()
+        del self.files["firmware.bin"]
+        self.signoff()
+        self.reject()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

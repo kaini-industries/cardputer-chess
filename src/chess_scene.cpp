@@ -8,9 +8,12 @@
 #include "puzzle_data.h"
 #include "terminal_reliability.h"
 #include <Arduino.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <new>
 
 // ── SAN Formatting ───────────────────────────────────────────────────
 // Must be called BEFORE the move is executed on the board.
@@ -188,11 +191,18 @@ void ChessScene::setup() {
 }
 
 void ChessScene::onEnter() {
+    m_sessionActive = true;
     m_leavingToMenu = false;
     if (m_clock.enabled() && !m_clock.hasStarted() &&
         m_uiState != UIState::GameOver) {
         m_clock.start(millis());
         saveGameState();
+    }
+    if (m_netMode == NetworkMode::Online && !m_reackGameStart) {
+        // The host starts White's authoritative clock on entry. Let the
+        // joiner leave its waiting screen immediately, even in untimed play.
+        m_lastHeartbeatSendTime = millis();
+        sendHeartbeat();
     }
     if (m_actionModal.isVisible()) {
         focusChain().focusWidget(&m_actionModal);
@@ -209,6 +219,7 @@ void ChessScene::onEnter() {
 }
 
 void ChessScene::onTick(uint32_t dt_ms) {
+    if (m_leavingToMenu) return;
     const bool reviewingFinishedGame =
         m_uiState == UIState::Reviewing &&
         m_preReviewState == UIState::GameOver;
@@ -229,15 +240,6 @@ void ChessScene::onTick(uint32_t dt_ms) {
             }
         }
         m_boardGrid.markDirty();  // Force redraw every frame during animation
-        if (m_gameOverModal.isVisible()) {
-            m_gameOverModal.markDirty();
-        }
-        if (m_exitModal.isVisible()) {
-            m_exitModal.markDirty();
-        }
-        if (m_actionModal.isVisible()) {
-            m_actionModal.markDirty();
-        }
     }
 
     // ── Timer countdown ──────────────────────────────────────
@@ -280,7 +282,7 @@ void ChessScene::onTick(uint32_t dt_ms) {
         recordCompletedGame();
     }
 
-    if (m_gameSaveDirty && m_netMode == NetworkMode::Local &&
+    if (!m_puzzleMode && m_gameSaveDirty && m_netMode == NetworkMode::Local &&
         !presentingFinishedGame && m_resultOutcome == GameOutcome::None &&
         (millis() - m_lastGameSaveAttempt) >= 1000) {
         saveGameState();
@@ -325,42 +327,40 @@ void ChessScene::onTick(uint32_t dt_ms) {
         }
     }
 
-    // AI turn: two-phase approach so "Thinking..." renders before search blocks.
-    // Phase 1: set thinking flag → status bar updates → frame renders.
-    // Phase 2 (next tick): run search → execute move.
-    // Skip while move animation is playing.
-    if (m_aiDifficulty != AIDifficulty::None &&
-        !m_moveAnim.active &&
-        m_uiState == UIState::SelectPiece &&
-        m_board.sideToMove() == m_aiColor) {
-
-        if (!m_aiThinking) {
-            // Phase 1: mark thinking, let the frame render "Thinking..."
+    // A timed turn continues behind Leave Game. The dialog still owns input
+    // and can be cancelled, but cannot run down the computer's clock for free.
+    const bool timedExit = m_clock.enabled() && m_uiState == UIState::ExitConfirm &&
+                           m_preExitState == UIState::SelectPiece;
+    if (m_aiDifficulty != AIDifficulty::None && !m_puzzleMode &&
+        (m_uiState == UIState::SelectPiece || timedExit) &&
+        m_board.sideToMove() == m_aiColor && !m_moveAnim.active) {
+        // Leave room for the final deadline poll, validation and clock commit.
+        // Under time pressure even the extra "Thinking..." frame can flag.
+        constexpr uint32_t reserveMs = 2 * FRAME_TIME_MS;
+        const bool timed = m_clock.enabled();
+        const uint32_t left = timed ? m_clock.remainingMsAt(m_aiColor, millis()) : 0;
+        const bool urgent = timed && left <= reserveMs + FRAME_TIME_MS;
+        if (!m_aiThinking && !urgent) {
             m_aiThinking = true;
             updateStatusBar();
         } else {
-            // Phase 2: run the search. A zero cap means the difficulty budget,
-            // so a flagged clock passes 1 ms instead of lifting the cap.
-            uint32_t aiTimeCapMs = 0;
-            if (m_clock.enabled()) {
-                aiTimeCapMs = m_clock.remainingMsAt(m_board.sideToMove(), millis());
-                if (aiTimeCapMs == 0) aiTimeCapMs = 1;
+            Move aiMove{};
+            if (!urgent) {
+                // A zero search budget means unrestricted by the clock.
+                aiMove = ChessAI::findBestMove(m_board, m_aiDifficulty,
+                                               timed ? left - reserveMs : 0);
             }
-            Move aiMove = ChessAI::findBestMove(m_board, m_aiDifficulty, aiTimeCapMs);
             m_aiThinking = false;
-
-            // Validate move before executing (defense-in-depth)
             MoveList legal;
             ChessRules::generateLegal(m_board, legal);
-            if (!legal.contains(aiMove)) {
-                // Should never happen — fall back to first legal move
-                if (legal.count > 0) {
-                    aiMove = legal.moves[0];
-                } else {
-                    return; // No legal moves — game should have ended
-                }
-            }
+            if (legal.count == 0) return;
+            if (urgent || !legal.contains(aiMove)) aiMove = legal.moves[0];
             executeMove(aiMove);
+            if (timedExit && m_exitModal.isVisible()) {
+                // executeMove deselects the piece. Keep the dialog state only
+                // if a terminal result has not superseded it.
+                m_uiState = UIState::ExitConfirm;
+            }
         }
     }
 
@@ -441,7 +441,8 @@ bool ChessScene::onInput(const InputEvent& event) {
         }
     }
 
-    // Block remaining game actions during move animation.
+    interruptTimedSlide();
+    // Untimed games and puzzle autoplay still wait for the slide.
     if (m_moveAnim.active) return true;
 
     // Puzzle mode keys
@@ -602,6 +603,13 @@ bool ChessScene::onInput(const InputEvent& event) {
 
 // ── Game Logic ────────────────────────────────────────────────────
 
+void ChessScene::interruptTimedSlide() {
+    if (m_clock.enabled() && m_moveAnim.active) {
+        m_moveAnim.active = false;
+        m_boardGrid.markDirty();
+    }
+}
+
 bool ChessScene::navigateBoardCursor(uint8_t key, uint8_t currentCol,
                                      uint8_t currentRow, uint8_t& nextCol,
                                      uint8_t& nextRow) {
@@ -628,6 +636,7 @@ bool ChessScene::navigateBoardCursor(uint8_t key, uint8_t currentCol,
         return true;
     }
 
+    interruptTimedSlide();
     if (m_uiState != UIState::ShowMoves) return false;
 
     Square destinations[64];
@@ -713,6 +722,7 @@ void ChessScene::newGame() {
     m_missingRemoteMoveSince = 0;
     m_timeGiftPending = false;
     m_deferredLocalTimeout = false;
+    m_resignationPending = false;
 
     m_board.setVariant(m_variant);
     m_board.setPositionIndex(m_positionIndex);
@@ -744,6 +754,7 @@ void ChessScene::newGame() {
 
 void ChessScene::onCellAction(uint8_t gridCol, uint8_t gridRow) {
     // Grid handles Enter before Scene::onInput(), so guard actions here too.
+    interruptTimedSlide();
     if (m_moveAnim.active || m_actionModal.isVisible() ||
         m_exitModal.isVisible() || m_gameOverModal.isVisible() ||
         m_uiState == UIState::GameOver || m_uiState == UIState::PromotionPending ||
@@ -908,9 +919,20 @@ void ChessScene::executeMove(const Move& move) {
     }
 
     // Format SAN before the move is applied (needs pre-move board state)
-    bool isCapture = !m_board.at(move.to.col, move.to.row).empty() || move.isEnPassant;
+    const bool isCapture = m_board.isCapture(move);
     char sanBuf[12];
     moveToSAN(sanBuf, sizeof(sanBuf), move, m_board, isCapture);
+
+    // Timed pass-and-play must use the next player's orientation immediately.
+    // An input can interrupt the slide, so freeze its coordinates only after
+    // flipping. Untimed pass-and-play retains the deferred flip.
+    const bool passAndPlay = m_netMode == NetworkMode::Local &&
+                             m_aiDifficulty == AIDifficulty::None && !m_puzzleMode;
+    const PieceColor next = opponent(mover);
+    if (passAndPlay && m_clock.enabled()) {
+        m_boardFlipped = next == PieceColor::Black;
+        m_boardGrid.setCursor(toGridCol(move.to.col), toGridRow(move.to.row));
+    }
 
     // Set up move animation
     m_moveAnim.piece = m_board.at(move.from.col, move.from.row);
@@ -924,7 +946,11 @@ void ChessScene::executeMove(const Move& move) {
     m_moveAnim.toPx = toGridCol(move.to.col) * 15;
     m_moveAnim.toPy = toGridRow(move.to.row) * 15;
     m_moveAnim.elapsed = 0;
-    m_moveAnim.active = true;
+    // Timed AI turns can start thinking on the next tick. Avoid even a
+    // partial slide when the next player has less than a slide left.
+    m_moveAnim.active = !m_clock.enabled() ||
+        ((m_aiDifficulty == AIDifficulty::None || next != m_aiColor) &&
+         m_clock.remainingMsAt(next, moveTimestamp) > MoveAnim::DURATION_MS);
 
     // Store history for undo
     if (m_historyCount == MAX_HISTORY) {
@@ -1008,32 +1034,8 @@ void ChessScene::executeMove(const Move& move) {
             if (m_puzzleSolutionStep >= m_puzzleSolutionLen) {
                 // Puzzle solved!
                 PuzzleStorage::markPuzzleCompleted(m_puzzleProgress, m_puzzleIndex);
-                PuzzleStorage::saveProgress(m_puzzleProgress);
-
-                m_gameOverModal.clearButtons();
-                m_gameOverModal.setTitle("Correct!");
-                char msg[32];
-                snprintf(msg, sizeof(msg), "Puzzle %d solved", m_puzzleIndex + 1);
-                m_gameOverModal.setMessage(msg);
-                m_gameOverModal.addButton("Next", [this]() {
-                    m_gameOverModal.hide();
-                    uint8_t next = m_puzzleIndex + 1;
-                    if (next < puzzleCount()) {
-                        setPuzzleMode(next);
-                        focusChain().focusWidget(&m_boardGrid);
-                    } else {
-                        clearPuzzleMode();
-                        CardGFX::scenes().pop();
-                    }
-                });
-                m_gameOverModal.addButton("Menu", [this]() {
-                    m_gameOverModal.hide();
-                    clearPuzzleMode();
-                    CardGFX::scenes().pop();
-                });
-                m_gameOverModal.show();
-                focusChain().focusWidget(&m_gameOverModal);
-                m_uiState = UIState::GameOver;
+                m_puzzleProgressPending = true;
+                showPuzzleResult();
             } else if (m_puzzleSolutionStep < m_puzzleSolutionLen && (m_puzzleSolutionStep % 2 == 1)) {
                 // Auto-play opponent response (odd steps) after delay
                 m_puzzleAutoPlayPending = true;
@@ -1075,14 +1077,11 @@ void ChessScene::executeMove(const Move& move) {
         saveGameState();
     }
 
-    // Delay board flip until animation completes (flip would break animation coords)
-    if (m_netMode == NetworkMode::Local && m_aiDifficulty == AIDifficulty::None && !m_puzzleMode) {
-        m_moveAnim.pendingFlip = true;
-    }
+    m_moveAnim.pendingFlip = passAndPlay && !m_clock.enabled();
 }
 
 void ChessScene::undoLastMove() {
-    if (m_netMode == NetworkMode::Online) return; // Disabled in network mode
+    if (!canEditGame()) return;
     if (m_timeControl != TimeControl::None) return;
     if (m_historyCount == 0) return;
     if (m_historyOverflow) return;
@@ -1198,9 +1197,11 @@ void ChessScene::updateStatusBar() {
     }
     m_statusBar.setCenter(moveBuf);
 
-    // Right: check status or cursor coordinate
+    // Keep a failed save visible through cursor moves and retry ticks.
     if (m_uiState == UIState::GameOver) {
         // Already set by showGameOverModal
+    } else if (m_gameSaveDirty) {
+        m_statusBar.setRight("Save failed");
     } else if (ChessRules::isInCheck(m_board, m_board.sideToMove())) {
         m_statusBar.setRight("Check!");
     } else {
@@ -1375,6 +1376,17 @@ void ChessScene::finishGame(GameOutcome outcome,
     const uint32_t now = terminalTimestamp != 0
         ? terminalTimestamp : millis();
     if (m_clock.isRunning()) m_clock.pause(now);
+    if (m_resignationPending) {
+        // A receipt or an accepted competing result settles our proposal.
+        // Never send a stale queued resignation after finishing the game.
+        m_resignationPending = false;
+        m_controlAwaitingAck = false;
+        m_hasQueuedControl = false;
+        m_pendingControl = ControlNetMsg{};
+        m_queuedControl = ControlNetMsg{};
+        m_timeGiftPending = false;
+        m_deferredLocalTimeout = false;
+    }
     m_finishDrawOnAck = false;
     m_clockPausedForDrawAccept = false;
     m_localDrawOfferEventId = 0;
@@ -1463,6 +1475,17 @@ bool ChessScene::recordCompletedGame() {
     if (!m_terminalSummaryReady) return false;
 
     const GameSummary& summary = m_terminalSummary;
+    // An existing, different summary cannot be reconciled by replaying the
+    // journal. Detect it before writing anything, while keeping all profile
+    // mutations (including first-run creation) after the durable journal.
+    ProfileData profiles;
+    auto profileStatus = ProfileStorage::load(profiles);
+    if (profileStatus == ProfileStorage::LoadStatus::Loaded &&
+        ProfileStorage::findSummary(profiles, summary) ==
+            ProfileStorage::SummaryMatch::Conflict) {
+        m_statusBar.setRight("History ID conflict");
+        return false;
+    }
     const ProfileStorage::PendingSaveStatus journalStatus =
         ProfileStorage::savePendingResult(summary);
     if (journalStatus != ProfileStorage::PendingSaveStatus::Saved &&
@@ -1474,9 +1497,9 @@ bool ChessScene::recordCompletedGame() {
     }
     m_terminalJournaled = true;
 
-    ProfileData profiles;
-    const ProfileStorage::LoadStatus profileStatus =
-        ProfileStorage::loadOrCreate(profiles);
+    if (profileStatus == ProfileStorage::LoadStatus::Missing) {
+        profileStatus = ProfileStorage::loadOrCreate(profiles);
+    }
     if (profileStatus != ProfileStorage::LoadStatus::Loaded &&
         profileStatus != ProfileStorage::LoadStatus::Created) {
         m_statusBar.setRight("Profiles unavailable");
@@ -1608,23 +1631,55 @@ void ChessScene::leaveToMenu(bool discardUnsavedResult) {
         }
     }
 
+    if (m_resultOutcome == GameOutcome::None || discardUnsavedResult) {
+        const auto status = ChessStorage::clearGame(m_participants.gameId);
+        if (status == ChessStorage::ClearStatus::Unavailable ||
+            status == ChessStorage::ClearStatus::DifferentGame) {
+            const bool different = status == ChessStorage::ClearStatus::DifferentGame;
+            Modal& dialog = discardUnsavedResult ? m_actionModal : m_exitModal;
+            dialog.clearButtons();
+            dialog.setTitle("Save retained");
+            if (different) {
+                // The player confirmed departure. Stop all turn processing
+                // and autosaves while acknowledging the unrelated slot.
+                m_leavingToMenu = true;
+                dialog.setMessage("A different game is saved. It will be kept.");
+                dialog.addButton("Menu", [this]() { finishLeavingLocalGame(); });
+            } else {
+                dialog.setMessage("Could not discard the saved game.");
+                auto stay = [this, discardUnsavedResult]() {
+                    if (discardUnsavedResult) showUnsavedResultModal(false);
+                    else cancelExitToMenu();
+                };
+                dialog.setEscapeCallback(stay);
+                dialog.addButton("Stay", stay);
+                dialog.addButton("Retry", [this, discardUnsavedResult]() {
+                    leaveToMenu(discardUnsavedResult);
+                });
+            }
+            dialog.show();
+            focusChain().focusWidget(&dialog);
+            return;
+        }
+    }
+    finishLeavingLocalGame();
+}
+
+void ChessScene::finishLeavingLocalGame() {
+    if (CardGFX::scenes().active() != this) return;
     m_leavingToMenu = true;
     m_exitModal.hide();
     m_promotionModal.hide();
     m_gameOverModal.hide();
     m_actionModal.hide();
     if (m_resultOutcome == GameOutcome::None || m_resultRecorded ||
-        discardUnsavedResult) {
-        if (m_resultOutcome == GameOutcome::None || discardUnsavedResult) {
-            ChessStorage::clearIfGameId(m_participants.gameId);
-        }
+        !m_terminalJournaled) {
         // This sidecar is legacy-only. A guarded exact clear may tidy a known
         // record, but corrupt/future/unrelated metadata is preserved.
         ProfileStorage::clearActiveGame(m_participants);
     }
 
-    // Reset transient session state without calling newGame(); queued input is
-    // still routed to this scene until the current frame finishes.
+    // Reset transient state without creating another game.
     m_aiDifficulty = AIDifficulty::None;
     m_aiThinking = false;
     m_localColor = PieceColor::White;
@@ -1641,6 +1696,7 @@ void ChessScene::leaveToMenu(bool discardUnsavedResult) {
 
 void ChessScene::leaveOnlineGame(bool force, bool discardUnsavedResult) {
     if (CardGFX::scenes().active() != this || m_leavingToMenu) return;
+    if (!force && m_resignationPending) return;
     const bool reviewingFinishedGame =
         m_uiState == UIState::Reviewing &&
         m_preReviewState == UIState::GameOver;
@@ -1683,27 +1739,33 @@ void ChessScene::leaveOnlineGame(bool force, bool discardUnsavedResult) {
 
 void ChessScene::quitUnfinishedOnlineGame() {
     if (m_netMode != NetworkMode::Online || m_leavingToMenu ||
-        m_resultOutcome != GameOutcome::None) {
+        m_resignationPending || m_resultOutcome != GameOutcome::None) {
         return;
     }
-    // Finish as a local loss and send the MACed GameEnd now. leaveOnlineGame
-    // still waits for the terminal drain or the Quit Anyway path.
-    // Reuse an in-flight control id so the peer is still waiting for this
-    // event. A fresh id is rejected as out of sequence.
-    if (m_controlAwaitingAck && m_pendingControl.eventId != 0) {
-        m_nextControlEventId = m_pendingControl.eventId;
+    // A lost receipt does not tell us whether the peer applied the previous
+    // action. Keep its bytes and sequence intact, even after fast retries
+    // stopped. sendControl queues GameEnd until delivery is resolved.
+    if (m_pendingControl.eventId != 0) {
+        m_controlAwaitingAck = true;
+        m_controlRetryCount = 0;
+        m_lastControlSendTime = millis();
     }
-    m_finishDrawOnAck = false;
-    m_clockPausedForDrawAccept = false;
-    m_timeGiftPending = false;
-    m_controlAwaitingAck = false;
-    m_hasQueuedControl = false;
-    m_pendingControl = ControlNetMsg{};
+    if (m_clock.isRunning()) m_clock.pause(millis());
+    m_disconnectShown = false;
+    m_resignationPending = true;
     const GameOutcome outcome = m_localColor == PieceColor::White
         ? GameOutcome::BlackWin : GameOutcome::WhiteWin;
-    finishGame(outcome, TerminationReason::Resignation, "Resigned",
-               outcome == GameOutcome::WhiteWin ? "White wins!" : "Black wins!",
-               true);
+    sendGameEnd(outcome, TerminationReason::Resignation);
+    showPendingResignation();
+}
+
+void ChessScene::showPendingResignation() {
+    m_actionModal.clearButtons();
+    m_actionModal.setTitle("Resigning");
+    m_actionModal.setMessage("Waiting for opponent receipt.");
+    m_actionModal.setEscapeCallback([]() {});
+    m_actionModal.show();
+    focusChain().focusWidget(&m_actionModal);
 }
 
 void ChessScene::showUnsavedResultModal(bool online) {
@@ -1868,7 +1930,8 @@ void ChessScene::renderCell(Canvas& canvas, uint8_t col, uint8_t gridRow,
     }
 
     // ── Capture indicator (highlighted square with enemy piece) ───
-    if (state.highlight && !piece.empty() && !state.selected) {
+    if (state.highlight && !piece.empty() && !state.selected &&
+        piece.color != displayBoard.sideToMove()) {
         // Draw corner triangles to indicate capture
         // Top-left corner
         for (int i = 0; i < 3; i++) {
@@ -2010,9 +2073,16 @@ void ChessScene::rebuildMoveList() {
 
 // ── Persistence ──────────────────────────────────────────────────────
 
+bool ChessScene::canEditGame() const {
+    return m_sessionActive && !m_leavingToMenu && !m_puzzleMode &&
+        m_netMode == NetworkMode::Local && m_resultOutcome == GameOutcome::None &&
+        m_uiState != UIState::GameOver;
+}
+
 bool ChessScene::saveGameState() {
     // Don't save network games (connection can't survive power cycle)
     if (m_netMode == NetworkMode::Online) return true;
+    if (!canEditGame()) return false;
 
     m_lastGameSaveAttempt = millis();
     const ChessClockSnapshot clock = m_clock.snapshot(millis());
@@ -2023,9 +2093,7 @@ bool ChessScene::saveGameState() {
         clock.whiteRemainingMs, clock.blackRemainingMs, clock.started,
         m_participants);
     m_gameSaveDirty = !saved;
-    if (!saved && m_uiState != UIState::GameOver) {
-        m_statusBar.setRight("Game save failed");
-    }
+    if (!saved) m_statusBar.setRight("Save failed");
     return saved;
 }
 
@@ -2042,33 +2110,92 @@ bool ChessScene::loadSavedGame() {
     bool timerRun;
     ActiveGameParticipants loadedParticipants;
 
+    // Decode and upgrade a candidate before changing the reusable scene. Keep
+    // the bounded history off the device loop stack.
+    ChessBoard loadedBoard;
+    std::unique_ptr<MoveRecord[]> loadedHistory(new (std::nothrow) MoveRecord[MAX_HISTORY]);
+    if (!loadedHistory) return false;
     const ChessStorage::LoadResult loadResult = ChessStorage::loadGame(
-        m_board, m_history, histCount, histOverflow,
+        loadedBoard, loadedHistory.get(), histCount, histOverflow,
         aiDiff, aiCol, localCol, flipped, variant,
         posIndex, tc, twMs, tbMs, timerRun, loadedParticipants);
     if (loadResult.status != ChessStorage::LoadStatus::Loaded) {
         return false;
     }
 
-    // Restore mode state
-    m_variant = variant;
-    m_positionIndex = posIndex;
-    m_board.setVariant(variant);
-    m_board.setPositionIndex(posIndex);
-    m_timeControl = tc;
-    m_clock.configure(tc);
+    ChessClock loadedClock(tc);
     if (tc != TimeControl::None) {
         ChessClockSnapshot clock;
         clock.timeControl = tc;
         clock.whiteRemainingMs = twMs;
         clock.blackRemainingMs = tbMs;
-        clock.activeSide = m_board.sideToMove();
+        clock.activeSide = loadedBoard.sideToMove();
         // A timed game resumes with the side-to-move clock active. This also
         // upgrades older pre-first-move saves to conventional clock behavior.
         clock.started = true;
         clock.paused = false;
-        if (!m_clock.loadSnapshot(clock, millis())) return false;
+        if (!loadedClock.loadSnapshot(clock, millis())) return false;
     }
+    if (!loadResult.participantsEmbedded) {
+        // Legacy active_meta was a separate write and cannot be proven to
+        // belong to this board. Attribute the migration only to the currently
+        // loaded profile (when available), otherwise use explicit guest names.
+        loadedParticipants = ActiveGameParticipants{};
+        ProfileData profiles;
+        const PlayerProfile* active =
+            ProfileStorage::load(profiles) ==
+                    ProfileStorage::LoadStatus::Loaded
+                ? GameRecords::activeProfile(profiles) : nullptr;
+        loadedParticipants.valid = true;
+        loadedParticipants.gameId = ChessZobrist::hash(loadedBoard) ^ millis();
+        if (loadedParticipants.gameId == 0) loadedParticipants.gameId = 1;
+        loadedParticipants.mode = aiDiff == AIDifficulty::None
+            ? GameMode::Local : GameMode::AI;
+        if (active) {
+            if (localCol == PieceColor::White) {
+                loadedParticipants.whiteProfileId = active->id;
+                std::strncpy(loadedParticipants.whiteName, active->name,
+                             PLAYER_NAME_MAX);
+            } else {
+                loadedParticipants.blackProfileId = active->id;
+                std::strncpy(loadedParticipants.blackName, active->name,
+                             PLAYER_NAME_MAX);
+            }
+        }
+        if (loadedParticipants.whiteName[0] == '\0') {
+            std::strcpy(loadedParticipants.whiteName,
+                        aiDiff != AIDifficulty::None && aiCol == PieceColor::White
+                            ? "Computer" : "White");
+        }
+        if (loadedParticipants.blackName[0] == '\0') {
+            std::strcpy(loadedParticipants.blackName,
+                        aiDiff != AIDifficulty::None && aiCol == PieceColor::Black
+                            ? "Computer" : "Black");
+        }
+    }
+
+    // Saves precede the deferred pass-and-play board flip.
+    if (aiDiff == AIDifficulty::None) {
+        flipped = loadedBoard.sideToMove() == PieceColor::Black;
+    }
+    if (loadResult.sourceVersion < ChessStorageCodec::CURRENT_VERSION) {
+        const auto snapshot = loadedClock.snapshot(millis());
+        if (!ChessStorage::saveGame(
+                loadedBoard, loadedHistory.get(), histCount, histOverflow,
+                aiDiff, aiCol, localCol, flipped, variant, posIndex, tc,
+                snapshot.whiteRemainingMs, snapshot.blackRemainingMs, snapshot.started,
+                loadedParticipants)) {
+            return false;
+        }
+    }
+
+    m_variant = variant;
+    m_positionIndex = posIndex;
+    m_board = loadedBoard;
+    std::copy_n(loadedHistory.get(), histCount, m_history);
+    m_timeControl = tc;
+    m_clock = loadedClock;
+    m_participants = loadedParticipants;
     m_aiDifficulty = aiDiff;
     m_aiColor = aiCol;
     m_aiThinking = false;
@@ -2090,51 +2217,6 @@ bool ChessScene::loadSavedGame() {
     m_lastGameSaveAttempt = 0;
     m_clockPausedForReview = false;
     m_clockPausedForExit = false;
-    if (loadResult.participantsEmbedded) {
-        m_participants = loadedParticipants;
-    } else {
-        // Legacy active_meta was a separate write and cannot be proven to
-        // belong to this board. Attribute the migration only to the currently
-        // loaded profile (when available), otherwise use explicit guest names.
-        m_participants = ActiveGameParticipants{};
-        ProfileData profiles;
-        const PlayerProfile* active =
-            ProfileStorage::load(profiles) ==
-                    ProfileStorage::LoadStatus::Loaded
-                ? GameRecords::activeProfile(profiles) : nullptr;
-        m_participants.valid = true;
-        m_participants.gameId = ChessZobrist::hash(m_board) ^ millis();
-        if (m_participants.gameId == 0) m_participants.gameId = 1;
-        m_participants.mode = aiDiff == AIDifficulty::None
-            ? GameMode::Local : GameMode::AI;
-        if (active) {
-            if (localCol == PieceColor::White) {
-                m_participants.whiteProfileId = active->id;
-                std::strncpy(m_participants.whiteName, active->name,
-                             PLAYER_NAME_MAX);
-            } else {
-                m_participants.blackProfileId = active->id;
-                std::strncpy(m_participants.blackName, active->name,
-                             PLAYER_NAME_MAX);
-            }
-        }
-        if (m_participants.whiteName[0] == '\0') {
-            std::strcpy(m_participants.whiteName,
-                        aiDiff != AIDifficulty::None && aiCol == PieceColor::White
-                            ? "Computer" : "White");
-        }
-        if (m_participants.blackName[0] == '\0') {
-            std::strcpy(m_participants.blackName,
-                        aiDiff != AIDifficulty::None && aiCol == PieceColor::Black
-                            ? "Computer" : "Black");
-        }
-    }
-
-    // For local pass-and-play, recalculate flip from sideToMove
-    // (saveGameState runs before the pending animation flip completes)
-    if (m_aiDifficulty == AIDifficulty::None) {
-        m_boardFlipped = (m_board.sideToMove() == PieceColor::Black);
-    }
     m_historyCount = histCount;
     m_historyOverflow = histOverflow;
     m_reviewBoard = m_board;
@@ -2153,7 +2235,8 @@ bool ChessScene::loadSavedGame() {
         m_lastTo = NO_SQUARE;
     }
 
-    // Rebuild the move list display
+    // Rebuild the move list display even when returning from a puzzle.
+    updateMovesLabel();
     rebuildMoveList();
     updateBoardHighlights();
     updateStatusBar();
@@ -2168,12 +2251,6 @@ bool ChessScene::loadSavedGame() {
         if (!isNoSquare(king)) {
             m_boardGrid.setCursor(toGridCol(king.col), toGridRow(king.row));
         }
-    }
-
-    if (loadResult.sourceVersion < ChessStorageCodec::CURRENT_VERSION) {
-        // Do not let play continue on a legacy save until its board and
-        // participants have been atomically upgraded to the current format.
-        if (!saveGameState()) return false;
     }
 
     m_boardGrid.markDirty();
@@ -2362,6 +2439,10 @@ void ChessScene::setParticipants(
 // ── Puzzle Mode ──────────────────────────────────────────────────────
 
 void ChessScene::setPuzzleMode(uint8_t puzzleIndex) {
+    m_aiDifficulty = AIDifficulty::None;
+    m_aiThinking = false;
+    m_netMode = NetworkMode::Local;
+    m_gameSaveDirty = false;
     m_puzzleMode = false;
     m_puzzleIndex = puzzleIndex;
     m_puzzleSolutionStep = 0;
@@ -2403,8 +2484,9 @@ void ChessScene::setPuzzleMode(uint8_t puzzleIndex) {
     m_puzzleRating = prating;
     m_puzzleFeedbackUntil = 0;
 
-    // Load progress
-    PuzzleStorage::loadProgress(m_puzzleProgress);
+    // Never replace an unsaved solve. saveProgress re-reads and merges with
+    // durable progress even if the initial read was unavailable.
+    if (!m_puzzleProgressPending) PuzzleStorage::loadProgress(m_puzzleProgress);
 
     // Set up UI
     m_uiState = UIState::SelectPiece;
@@ -2435,6 +2517,45 @@ void ChessScene::setPuzzleMode(uint8_t puzzleIndex) {
     m_boardGrid.markDirty();
 }
 
+bool ChessScene::flushPuzzleProgress() {
+    if (m_puzzleProgressPending && PuzzleStorage::saveProgress(m_puzzleProgress)) {
+        m_puzzleProgressPending = false;
+    }
+    return !m_puzzleProgressPending;
+}
+
+void ChessScene::showPuzzleResult() {
+    m_uiState = UIState::GameOver;
+    m_gameOverModal.clearButtons();
+    m_gameOverModal.setTitle("Correct!");
+    if (flushPuzzleProgress()) {
+        char msg[32];
+        snprintf(msg, sizeof(msg), "Puzzle %d solved", m_puzzleIndex + 1);
+        m_gameOverModal.setMessage(msg);
+        m_gameOverModal.addButton("Next", [this]() {
+            m_gameOverModal.hide();
+            const uint8_t next = m_puzzleIndex + 1;
+            if (next < puzzleCount()) {
+                setPuzzleMode(next);
+                focusChain().focusWidget(&m_boardGrid);
+            } else {
+                clearPuzzleMode();
+                CardGFX::scenes().pop();
+            }
+        });
+    } else {
+        m_gameOverModal.setMessage("Puzzle solved. Progress not saved. Retry before powering off.");
+        m_gameOverModal.addButton("Retry", [this]() { showPuzzleResult(); });
+    }
+    m_gameOverModal.addButton("Menu", [this]() {
+        m_gameOverModal.hide();
+        clearPuzzleMode();
+        CardGFX::scenes().pop();
+    });
+    m_gameOverModal.show();
+    focusChain().focusWidget(&m_gameOverModal);
+}
+
 void ChessScene::clearPuzzleMode() {
     m_puzzleMode = false;
     m_puzzleAutoPlayPending = false;
@@ -2443,6 +2564,7 @@ void ChessScene::clearPuzzleMode() {
 // ── AI Mode ──────────────────────────────────────────────────────────
 
 void ChessScene::setAIMode(AIDifficulty difficulty, PieceColor aiColor) {
+    m_netMode = NetworkMode::Local;
     m_aiDifficulty = difficulty;
     m_aiColor = aiColor;
     m_aiThinking = false;
@@ -2573,6 +2695,8 @@ void ChessScene::setNetworkMode(PieceColor localColor, uint32_t sessionId,
                                 const char* opponentName,
                                 bool reackGameStart,
                                 const uint8_t macKey[NetCrypto::KEY_SIZE]) {
+    m_aiDifficulty = AIDifficulty::None;
+    m_aiThinking = false;
     m_netMode = NetworkMode::Online;
     if (macKey != nullptr) std::memcpy(m_macKey, macKey, sizeof(m_macKey));
     else std::memset(m_macKey, 0, sizeof(m_macKey));
@@ -2660,6 +2784,8 @@ void ChessScene::setNetworkMode(PieceColor localColor, uint32_t sessionId,
 
 void ChessScene::clearNetworkMode() {
     EspNowTransport::instance().shutdown();
+    m_aiDifficulty = AIDifficulty::None;
+    m_aiThinking = false;
     m_netMode = NetworkMode::Local;
     m_localColor = PieceColor::White;
     m_boardFlipped = false;
@@ -2799,17 +2925,14 @@ void ChessScene::pollNetwork() {
                 if (isValidGameHeader(ack.header, NetMsgType::MoveAck,
                                       m_networkGameId, m_sessionId) &&
                     m_awaitingAck && ack.sequence == m_lastSentSeq) {
-                    noteValidPeerPacket(now);
                     if ((ack.status == NetAckStatus::Accepted ||
                          ack.status == NetAckStatus::Duplicate) &&
                         ack.boardHash == m_lastSentPostHash) {
                         m_awaitingAck = false;
-                    } else if (ack.status == NetAckStatus::Accepted ||
-                               ack.status == NetAckStatus::Duplicate) {
-                        m_awaitingAck = false;
-                        onConnectionLost("Game out of sync");
-                    } else if (ack.status == NetAckStatus::Rejected) {
-                        m_awaitingAck = false;
+                        noteValidPeerPacket(now);
+                    } else {
+                        // A rejection or a mismatching receipt is not proof
+                        // of delivery. Retain the move for the retry stream.
                         onConnectionLost("Game out of sync");
                     }
                 }
@@ -2828,11 +2951,13 @@ void ChessScene::pollNetwork() {
                 !isValidColorValue(heartbeat.activeColor)) {
                 break;
             }
-            noteValidPeerPacket(now);
             const uint32_t boardHash = ChessZobrist::hash(m_board);
             const NetPositionRelation relation = classifyNetPosition(
                 m_positionEpoch, boardHash,
                 heartbeat.positionEpoch, heartbeat.boardHash);
+            // A live radio link alone does not establish agreement. Leave
+            // recovery visible while either board is still missing a move.
+            m_lastValidPeerPacketTime = now;
             if (relation == NetPositionRelation::Match) {
                 // If a newer heartbeat already proved the peer is one move
                 // ahead, this exact-position heartbeat is merely reordered
@@ -2842,6 +2967,9 @@ void ChessScene::pollNetwork() {
                     heartbeat.lastAppliedSequence == m_lastSentSeq &&
                     boardHash == m_lastSentPostHash) {
                     m_awaitingAck = false;
+                }
+                if (!m_awaitingAck && !m_missingRemoteMove) {
+                    noteValidPeerPacket(now);
                 }
                 const PieceColor active =
                     static_cast<PieceColor>(heartbeat.activeColor);
@@ -2911,6 +3039,7 @@ void ChessScene::pollNetwork() {
                             // Do not guess whether the remote side committed the
                             // gift. Preserve the immutable pending packet so a
                             // deliberate Wait can retry it.
+                            if (m_resignationPending) break;
                             m_controlAwaitingAck = false;
                             onConnectionLost("Gift confirmation mismatch");
                             break;
@@ -2919,6 +3048,7 @@ void ChessScene::pollNetwork() {
                             !remoteClockRaiseAllowed(
                                 m_timeGiftRecipient, ack.clockRemainingMs,
                                 saturatingAddMs(15000, kRemoteClockSkewMs))) {
+                            if (m_resignationPending) break;
                             m_controlAwaitingAck = false;
                             onConnectionLost("Clock out of sync");
                             break;
@@ -2926,6 +3056,10 @@ void ChessScene::pollNetwork() {
                         const bool completesTerminalReceipt =
                             m_pendingControl.control ==
                                 NetControlType::GameEnd;
+                        if (completesTerminalReceipt &&
+                            ack.boardHash != m_pendingControl.boardHash) {
+                            break;
+                        }
                         const bool completesDraw =
                             m_finishDrawOnAck &&
                             m_pendingControl.control ==
@@ -2942,8 +3076,8 @@ void ChessScene::pollNetwork() {
                             m_pendingControl = ControlNetMsg{};
                             updateStatusBar();
                             m_statusBar.setRight("Gave +15 sec");
-                            sendQueuedControl();
                             finishDeferredTimeoutIfReady();
+                            sendQueuedControl();
                         } else if (completesDraw) {
                             m_pendingControl = ControlNetMsg{};
                             m_finishDrawOnAck = false;
@@ -2955,6 +3089,10 @@ void ChessScene::pollNetwork() {
                         } else if (m_finishDrawOnAck &&
                                    m_pendingControl.control ==
                                        NetControlType::DrawAccept) {
+                            if (m_resignationPending) {
+                                m_controlAwaitingAck = true;
+                                break;
+                            }
                             m_finishDrawOnAck = false;
                             m_pendingControl = ControlNetMsg{};
                             if (m_clockPausedForDrawAccept) {
@@ -2966,6 +3104,18 @@ void ChessScene::pollNetwork() {
                             m_pendingControl = ControlNetMsg{};
                             sendQueuedControl();
                             if (completesTerminalReceipt) {
+                                if (m_resignationPending) {
+                                    // Only an accepted resignation belongs
+                                    // in the immutable journal and stats.
+                                    const bool whiteWon =
+                                        m_localColor == PieceColor::Black;
+                                    finishGame(whiteWon ? GameOutcome::WhiteWin
+                                                       : GameOutcome::BlackWin,
+                                               TerminationReason::Resignation,
+                                               "Resigned", whiteWon
+                                                   ? "White wins!" : "Black wins!",
+                                               false, now);
+                                }
                                 m_terminalDrainUntil = now;
                                 if (m_actionModal.isVisible()) {
                                     m_actionModal.hide();
@@ -2981,6 +3131,21 @@ void ChessScene::pollNetwork() {
                             }
                         }
                     } else if (ack.status == NetAckStatus::Rejected) {
+                        if (m_resignationPending &&
+                            m_pendingControl.control == NetControlType::GameEnd &&
+                            ack.boardHash != m_pendingControl.boardHash &&
+                            ack.boardHash == ChessZobrist::hash(m_board)) {
+                            // The opponent moved before getting our quit.
+                            // Only a rejection on the new, verified board
+                            // permits replacing that unconsumed proposal.
+                            m_pendingControl.boardHash = ack.boardHash;
+                            const auto clock = m_clock.snapshot(now);
+                            m_pendingControl.whiteRemainingMs = clock.whiteRemainingMs;
+                            m_pendingControl.blackRemainingMs = clock.blackRemainingMs;
+                            stampSessionPacket(&m_pendingControl,
+                                               sizeof(m_pendingControl), m_macKey);
+                            break;
+                        }
                         const bool rejectedTimeGift =
                             m_timeGiftPending &&
                             m_pendingControl.control ==
@@ -3073,17 +3238,18 @@ void ChessScene::pollNetwork() {
         }
     }
 
-    if (m_awaitingAck && (now - m_lastMoveSendTime) > 200) {
-        ++m_moveRetryCount;
-        if (m_moveRetryCount > 25) {
-            m_awaitingAck = false;
-            onConnectionLost();
-        } else {
-            m_lastMoveSendTime = now;
-            transport.send(
-                reinterpret_cast<const uint8_t*>(&m_lastSentMove),
-                sizeof(m_lastSentMove));
+    // Back off without forgetting an unconfirmed move. A peer one ply
+    // behind cannot recover that move from a heartbeat.
+    const uint32_t moveRetryInterval = m_moveRetryCount >= 25 ? 1000 : 200;
+    if (m_awaitingAck && now - m_lastMoveSendTime > moveRetryInterval) {
+        if (m_moveRetryCount < 25) {
+            ++m_moveRetryCount;
+            if (m_moveRetryCount == 25) onConnectionLost();
         }
+        m_lastMoveSendTime = now;
+        transport.send(
+            reinterpret_cast<const uint8_t*>(&m_lastSentMove),
+            sizeof(m_lastSentMove));
     }
 
     const bool hasTerminalGameEnd =
@@ -3097,7 +3263,13 @@ void ChessScene::pollNetwork() {
     if (m_controlAwaitingAck &&
         (now - m_lastControlSendTime) > controlRetryInterval) {
         if (m_controlRetryCount < 255) ++m_controlRetryCount;
-        if (m_controlRetryCount == 25 && m_finishDrawOnAck) {
+        const bool finished = m_uiState == UIState::GameOver ||
+            (m_uiState == UIState::Reviewing && m_preReviewState == UIState::GameOver);
+        const bool promptForResult = m_resignationPending
+            ? m_controlRetryCount == 25
+            : finished && !m_actionModal.isVisible() && m_controlRetryCount >= 25;
+        if (m_controlRetryCount == 25 && m_finishDrawOnAck &&
+            !m_resignationPending) {
             m_actionModal.clearButtons();
             m_actionModal.setTitle("Draw Pending");
             m_actionModal.setMessage("No confirmation yet.");
@@ -3117,20 +3289,19 @@ void ChessScene::pollNetwork() {
             });
             m_actionModal.show();
             focusChain().focusWidget(&m_actionModal);
-        } else if (m_controlRetryCount >= 25 &&
-                   hasTerminalGameEnd &&
-                   (m_uiState == UIState::GameOver ||
-                    (m_uiState == UIState::Reviewing &&
-                     m_preReviewState == UIState::GameOver)) &&
-                   !m_actionModal.isVisible()) {
+        } else if (hasTerminalGameEnd && promptForResult) {
             m_actionModal.clearButtons();
             m_actionModal.setTitle("Result Pending");
-            m_actionModal.setMessage("Waiting for opponent receipt.");
+            m_actionModal.setMessage(m_resignationPending
+                ? "Quit Anyway leaves this game unscored locally."
+                : "Waiting for opponent receipt.");
             auto keepWaitingForResult = [this]() {
                 m_actionModal.hide();
                 m_controlRetryCount = 0;
                 m_lastControlSendTime = millis();
-                if (m_uiState == UIState::Reviewing &&
+                if (m_resignationPending) {
+                    showPendingResignation();
+                } else if (m_uiState == UIState::Reviewing &&
                     m_preReviewState == UIState::GameOver) {
                     focusChain().focusWidget(&m_boardGrid);
                 } else {
@@ -3257,6 +3428,7 @@ void ChessScene::onRemoteMoveReceived(const MoveNetMsg& msg) {
     m_applyingRemoteMove = true;
     executeMove(move);
     m_applyingRemoteMove = false;
+    if (m_resignationPending && m_clock.isRunning()) m_clock.pause(millis());
 
     const uint32_t appliedHash = ChessZobrist::hash(m_board);
     if (appliedHash != msg.postBoardHash) {
@@ -3415,7 +3587,8 @@ void ChessScene::onControlReceived(const ControlNetMsg& msg) {
                 msg.boardHash == m_localDrawOfferBoardHash;
         }
     } else if (msg.control == NetControlType::TimeGift) {
-        valid = valid && m_resultOutcome == GameOutcome::None &&
+        valid = valid && !m_resignationPending &&
+                m_resultOutcome == GameOutcome::None &&
                 m_clock.enabled() && msg.valueMs == 15000 &&
                 msg.arg0 == static_cast<uint8_t>(m_localColor) &&
                 msg.arg1 == 0 && msg.relatedEventId == 0 &&
@@ -3509,6 +3682,20 @@ void ChessScene::onControlReceived(const ControlNetMsg& msg) {
                     valid = false;
                     break;
             }
+        }
+    }
+
+    if (valid && msg.control == NetControlType::GameEnd) {
+        // Never confirm an outcome inconsistent with our committed record.
+        // If both quit on the same board, the side to move resigns first.
+        // Both peers know the turn, so packet order cannot change priority.
+        if (m_resultOutcome != GameOutcome::None) {
+            valid = m_resultOutcome == remoteOutcome &&
+                    m_termination == remoteTermination;
+        } else if (m_resignationPending &&
+                   remoteTermination == TerminationReason::Resignation &&
+                   m_board.sideToMove() == m_localColor) {
+            valid = false;
         }
     }
 
@@ -3632,6 +3819,7 @@ void ChessScene::onControlReceived(const ControlNetMsg& msg) {
                 m_pendingControl.control == NetControlType::DrawOffer) {
                 m_controlAwaitingAck = false;
                 m_pendingControl = ControlNetMsg{};
+                sendQueuedControl();
             }
             m_localDrawOfferEventId = 0;
             m_localDrawOfferBoardHash = 0;
@@ -3756,11 +3944,7 @@ void ChessScene::confirmResign() {
     m_actionModal.setEscapeCallback([this]() { closeActionModal(); });
     m_actionModal.addButton("Resign", [this]() {
         m_actionModal.hide();
-        const GameOutcome outcome = m_localColor == PieceColor::White
-            ? GameOutcome::BlackWin : GameOutcome::WhiteWin;
-        finishGame(outcome, TerminationReason::Resignation, "Resigned",
-                   outcome == GameOutcome::WhiteWin
-                       ? "White wins!" : "Black wins!", true);
+        quitUnfinishedOnlineGame();
     });
     m_actionModal.addButton("Cancel", [this]() { closeActionModal(); });
     m_actionModal.show();
@@ -3777,7 +3961,8 @@ void ChessScene::sendGameEnd(GameOutcome outcome,
 }
 
 bool ChessScene::localMoveBlockedByControl() const {
-    return m_netMode == NetworkMode::Online && m_timeGiftPending;
+    return m_netMode == NetworkMode::Online &&
+           (m_timeGiftPending || m_resignationPending);
 }
 
 GameOutcome ChessScene::timeoutOutcome(PieceColor flagged) const {
@@ -3807,7 +3992,8 @@ void ChessScene::finishDeferredTimeoutIfReady() {
 void ChessScene::onConnectionLost(const char* message) {
     const bool reviewingFinishedGame =
         m_uiState == UIState::Reviewing && m_preReviewState == UIState::GameOver;
-    if (m_disconnectShown || m_uiState == UIState::GameOver ||
+    if (m_disconnectShown || m_resignationPending ||
+        m_uiState == UIState::GameOver ||
         reviewingFinishedGame) {
         return;
     }

@@ -139,16 +139,14 @@ static int16_t scoreMoveForOrdering(const Move& move, const ChessBoard& board) {
     }
 
     // MVV-LVA for captures: prioritize capturing high-value pieces with low-value attackers
-    Piece captured = board.at(move.to.col, move.to.row);
-    if (!captured.empty()) {
+    if (!board.isCapture(move)) return score;
+    if (move.isEnPassant) {
+        score += 1000;
+    } else {
+        Piece captured = board.at(move.to.col, move.to.row);
         Piece attacker = board.at(move.from.col, move.from.row);
         score += MATERIAL[static_cast<uint8_t>(captured.type)] * 10
                - MATERIAL[static_cast<uint8_t>(attacker.type)];
-    }
-
-    // En passant capture
-    if (move.isEnPassant) {
-        score += 1000; // Worth a pawn capture
     }
 
     return score;
@@ -223,10 +221,7 @@ static int16_t quiesce(ChessBoard& board, int16_t alpha, int16_t beta,
         const Move& m = moves.moves[i];
 
         // Only consider captures and promotions (but search all moves when in check)
-        if (!inCheck) {
-            bool isCapture = !board.at(m.to.col, m.to.row).empty() || m.isEnPassant;
-            if (!isCapture && m.promotion == PieceType::None) continue;
-        }
+        if (!inCheck && !board.isCapture(m) && m.promotion == PieceType::None) continue;
 
         MoveRecord rec = board.makeMove(m);
         int16_t score = -quiesce(board, -beta, -alpha, qdepth + 1, ply + 1);

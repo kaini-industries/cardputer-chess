@@ -8,11 +8,11 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Existing tag to build (for example, v0.20.0)
+        description: Existing tag matching the firmware version (for example, v0.21.0)
         required: true
         type: string
       release_channel:
-        description: Optionally attach the verified assets to a non-final GitHub release
+        description: Build a tag for testing or promote an approved main run without rebuilding
         required: true
         default: ci-only
         type: choice
@@ -20,6 +20,14 @@ on:
           - ci-only
           - draft
           - prerelease
+      candidate_run_id:
+        description: Successful main push run ID (required for draft or prerelease)
+        required: false
+        type: string
+      candidate_sha256:
+        description: Approved SHA-256 of the candidate SHA256SUMS file (required for draft or prerelease)
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -39,16 +47,11 @@ defaults:
 
 jobs:
   build:
+    if: github.event_name != 'workflow_dispatch' || inputs.release_channel == 'ci-only'
     name: Test, build, and verify Cardputer Advance artifacts
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    outputs:
-      artifact_name: ${{ steps.version.outputs.artifact_name }}
-      release_tag: ${{ steps.version.outputs.release_tag }}
-      stage_dir: ${{ steps.version.outputs.stage_dir }}
-      version: ${{ steps.version.outputs.version }}
-
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -131,6 +134,9 @@ jobs:
           python -m pip install --disable-pip-version-check "platformio==${PLATFORMIO_CORE_VERSION}"
           pio --version
 
+      - name: Test release promotion offline
+        run: python3 test/release_regressions/run.py
+
       - name: Validate native chess behavior
         run: |
           set -euo pipefail
@@ -148,6 +154,11 @@ jobs:
           set -euo pipefail
           pio run -e cardputer-adv -t clean
           pio run -e cardputer-adv
+          if [[ -n "$(git status --porcelain --untracked-files=all)" ]]; then
+            echo "ERROR: the build changed the source checkout" >&2
+            git status --short >&2
+            exit 1
+          fi
 
       - name: Verify release artifact set and checksums
         env:
@@ -203,7 +214,6 @@ jobs:
 
       - name: Verify manifest, partition limits, and merged flash layout
         env:
-          EXPECTED_COMMIT: ${{ github.sha }}
           STAGE_DIR: ${{ steps.version.outputs.stage_dir }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
@@ -425,87 +435,37 @@ jobs:
             ${{ steps.version.outputs.stage_dir }}/release-manifest.json
             ${{ steps.version.outputs.stage_dir }}/SHA256SUMS
 
+      - name: Record the release candidate
+        if: github.event_name == 'push'
+        env:
+          STAGE_DIR: ${{ steps.version.outputs.stage_dir }}
+        run: |
+          {
+            echo "Candidate run ID: $GITHUB_RUN_ID"
+            echo "Commit: $GITHUB_SHA"
+            echo "SHA-256 of SHA256SUMS: $(sha256sum "$STAGE_DIR/SHA256SUMS" | cut -d' ' -f1)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
   attach-release-assets:
-    name: Attach verified assets to a non-final GitHub release
+    name: Promote the approved main artifact without rebuilding
     if: github.event_name == 'workflow_dispatch' && inputs.release_channel != 'ci-only'
-    needs: build
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: write
-
     steps:
-      - name: Download verified CI artifact
-        uses: actions/download-artifact@v4
+      - name: Check out promotion tooling only
+        uses: actions/checkout@v4
         with:
-          name: ${{ needs.build.outputs.artifact_name }}
-          path: ${{ needs.build.outputs.stage_dir }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
 
-      - name: Recheck downloaded checksums
+      - name: Verify the approved bytes and attach them to a draft or prerelease
         env:
-          STAGE_DIR: ${{ needs.build.outputs.stage_dir }}
-        run: |
-          set -euo pipefail
-          (
-            cd "$STAGE_DIR"
-            sha256sum --check --strict SHA256SUMS
-          )
-
-      - name: Create or verify non-final release and attach exact assets
-        env:
+          GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
           RELEASE_CHANNEL: ${{ inputs.release_channel }}
-          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
-          STAGE_DIR: ${{ needs.build.outputs.stage_dir }}
-          VERSION: ${{ needs.build.outputs.version }}
-        run: |
-          set -euo pipefail
-
-          release_json="$RUNNER_TEMP/release.json"
-          if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" > "$release_json" 2>/dev/null; then
-            is_draft="$(jq -r '.draft' "$release_json")"
-            is_prerelease="$(jq -r '.prerelease' "$release_json")"
-            if [[ "$RELEASE_CHANNEL" == "draft" && "$is_draft" != "true" ]]; then
-              echo "ERROR: '$RELEASE_TAG' already has a release that is not a draft" >&2
-              exit 1
-            fi
-            if [[ "$RELEASE_CHANNEL" == "prerelease" && "$is_prerelease" != "true" ]]; then
-              echo "ERROR: '$RELEASE_TAG' already has a release that is not a prerelease" >&2
-              exit 1
-            fi
-          else
-            notes="$RUNNER_TEMP/release-notes.md"
-            printf '%s\n' \
-              "Cardputer Advance firmware artifacts built and verified by GitHub Actions." \
-              "Review the generated manifest, checksums, and hardware test results before promoting this release." \
-              > "$notes"
-            if [[ "$RELEASE_CHANNEL" == "draft" ]]; then
-              gh release create "$RELEASE_TAG" \
-                --verify-tag \
-                --draft \
-                --title "$RELEASE_TAG" \
-                --notes-file "$notes"
-            elif [[ "$RELEASE_CHANNEL" == "prerelease" ]]; then
-              gh release create "$RELEASE_TAG" \
-                --verify-tag \
-                --prerelease \
-                --title "$RELEASE_TAG" \
-                --notes-file "$notes"
-            else
-              echo "ERROR: unsupported release channel '$RELEASE_CHANNEL'" >&2
-              exit 1
-            fi
-          fi
-
-          assets=(
-            "$STAGE_DIR/cardputer-chess-${VERSION}-m5-burner.bin"
-            "$STAGE_DIR/cardputer-chess-${VERSION}-app.bin"
-            "$STAGE_DIR/firmware.bin"
-            "$STAGE_DIR/cardputer-chess-${VERSION}-cardputer-advance-flash-bundle.zip"
-            "$STAGE_DIR/cardputer-chess-${VERSION}-debug.zip"
-            "$STAGE_DIR/release-manifest.json"
-            "$STAGE_DIR/SHA256SUMS"
-          )
-          gh release upload "$RELEASE_TAG" "${assets[@]}"
-
-          echo "Verified assets attached to the $RELEASE_CHANNEL release for $RELEASE_TAG."
-          echo "This workflow does not promote it to a final release."
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+          CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
+        run: python3 .github/scripts/promote_release.py

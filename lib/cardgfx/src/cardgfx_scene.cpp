@@ -54,6 +54,12 @@ void Scene::tickWidgets(uint32_t dt_ms) {
     }
 }
 
+void Scene::invalidateWidgets() {
+    for (uint8_t i = 0; i < m_widgetCount; ++i) {
+        if (m_widgets[i]->isVisible()) m_widgets[i]->markDirty();
+    }
+}
+
 void Scene::drawWidgets(Canvas& framebuffer, const Theme& theme) {
     // Pre-pass: detect widgets that just became hidden (dirty + not visible).
     // Clear their region and force visible widgets to redraw over it.
@@ -69,16 +75,25 @@ void Scene::drawWidgets(Canvas& framebuffer, const Theme& theme) {
             anyHidden = true;
         }
     }
-    if (anyHidden) {
-        for (uint8_t i = 0; i < m_widgetCount; i++) {
-            if (m_widgets[i]->isVisible()) {
-                m_widgets[i]->markDirty();
-            }
+    if (anyHidden) invalidateWidgets();
+
+    // A full-screen widget is opaque. While a modal is up, changes to the
+    // screen below it (e.g. a pairing retry) must never paint over the modal.
+    // Keep those changes dirty until the underlying widgets are exposed.
+    const auto coversScreen = [&framebuffer](const Bounds& b) {
+        return b.x == 0 && b.y == 0 && b.w == framebuffer.width() &&
+               b.h == framebuffer.height();
+    };
+    uint8_t first = 0;
+    for (uint8_t i = m_widgetCount; i > 0; --i) {
+        const Widget* w = m_widgets[i - 1];
+        if (w->isVisible() && coversScreen(w->bounds())) {
+            first = i - 1;
+            break;
         }
     }
 
-    // Draw visible dirty widgets into temporary canvases and blit to framebuffer.
-    for (uint8_t i = 0; i < m_widgetCount; i++) {
+    for (uint8_t i = first; i < m_widgetCount; i++) {
         Widget* w = m_widgets[i];
         if (!w->isVisible()) continue;
         if (!w->isDirty()) continue;
@@ -86,22 +101,27 @@ void Scene::drawWidgets(Canvas& framebuffer, const Theme& theme) {
         const Bounds& b = w->bounds();
         if (b.w == 0 || b.h == 0) continue;
 
-        // Create a temporary canvas sized to the widget
-        Canvas widgetCanvas;
-        bool usePsram = ((uint32_t)b.w * b.h * 2) > 4096;
-        if (!widgetCanvas.create(b.w, b.h, usePsram)) continue;
-
-        // Fill with background
-        widgetCanvas.fill(theme.bgPrimary);
-
-        // Let the widget draw
-        w->onDraw(widgetCanvas, theme);
-
-        // Blit to framebuffer
-        framebuffer.blit(widgetCanvas, b.x, b.y);
-
+        if (coversScreen(b)) {
+            // Same origin and clipping bounds. Avoid a second 64,800-byte
+            // allocation for a modal that already owns keyboard focus.
+            framebuffer.fill(theme.bgPrimary);
+            w->onDraw(framebuffer, theme);
+        } else {
+            Canvas widgetCanvas;
+            bool usePsram = ((uint32_t)b.w * b.h * 2) > 4096;
+            if (!widgetCanvas.create(b.w, b.h, usePsram)) continue;
+            widgetCanvas.fill(theme.bgPrimary);
+            w->onDraw(widgetCanvas, theme);
+            framebuffer.blit(widgetCanvas, b.x, b.y);
+        }
         w->clearDirty();
-        // widgetCanvas automatically destroyed at scope exit
+        // Repaint any partially overlapping foreground widgets in z-order.
+        for (uint8_t j = i + 1; j < m_widgetCount; ++j) {
+            Widget* above = m_widgets[j];
+            if (above->isVisible() && b.toRect().intersects(above->bounds().toRect())) {
+                above->markDirty();
+            }
+        }
     }
 }
 
@@ -159,6 +179,7 @@ bool SceneManager::push(Scene* scene, Transition transition) {
 
     // Push new scene
     m_stack[m_stackDepth++] = scene;
+    ++m_stackRevision;
     scene->onEnter();
 
     if (transition != Transition::None) {
@@ -177,6 +198,7 @@ Scene* SceneManager::pop(Transition transition) {
     if (m_stackDepth == 0) return nullptr;
 
     Scene* popped = m_stack[--m_stackDepth];
+    ++m_stackRevision;
     popped->onExit();
     m_stack[m_stackDepth] = nullptr;
 
@@ -199,6 +221,7 @@ bool SceneManager::replace(Scene* scene, Transition transition) {
     } else {
         m_stack[m_stackDepth++] = scene;
     }
+    ++m_stackRevision;
     scene->onEnter();
 
     if (transition != Transition::None) {
@@ -230,32 +253,31 @@ void SceneManager::processFrame(uint32_t dt_ms, InputManager& input,
     // Clear framebuffer when switching to a different scene
     if (current != m_lastRendered) {
         fb.fill(theme.bgPrimary);
+        current->invalidateWidgets();
         m_lastRendered = current;
     }
 
     // 1. Tick
+    const uint32_t revision = m_stackRevision;
     current->onTick(dt_ms);
-    current->tickWidgets(dt_ms);
+    if (revision == m_stackRevision) current->tickWidgets(dt_ms);
 
-    // 2. Process input
-    while (input.hasEvents()) {
+    // 2. A polled batch belongs to its original scene. Once that scene exits,
+    // never deliver leftover shortcuts to it or to its replacement.
+    while (revision == m_stackRevision && input.hasEvents()) {
         InputEvent event = input.nextEvent();
-
-        // Scene-level bindings checked by the caller (or we could
-        // integrate InputManager bindings here)
         if (input.processBindings(event)) continue;
-
-        // Route to scene's widget focus chain
+        if (revision != m_stackRevision) break;
         current->routeInput(event);
     }
 
-    // Re-check active scene — input handlers may have pushed/popped
-    Scene* afterInput = active();
-    if (afterInput != current) {
-        current = afterInput;
+    if (revision != m_stackRevision) {
+        input.clearEvents();
+        current = active();
+        m_lastRendered = current;
         if (!current) return;
         fb.fill(theme.bgPrimary);
-        m_lastRendered = current;
+        current->invalidateWidgets();
     }
 
     // 3. Draw
