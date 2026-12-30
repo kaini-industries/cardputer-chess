@@ -257,22 +257,32 @@ void SceneManager::processFrame(uint32_t dt_ms, InputManager& input,
         m_lastRendered = current;
     }
 
-    // 1. Tick
+    // The keyboard was polled before this tick. A network event can open
+    // a dialog, or reuse the same dialog for a completely different choice.
     const uint32_t revision = m_stackRevision;
+    const auto focused = [current]() -> Widget* {
+        Widget* w = current->focusChain().focused();
+        return w && w->isVisible() ? w : nullptr;
+    };
+    Widget* const target = focused();
+    const uint16_t actions = target ? target->inputRevision() : 0;
+    const auto sameTarget = [&]() {
+        return revision == m_stackRevision && focused() == target &&
+               (!target || target->inputRevision() == actions);
+    };
     current->onTick(dt_ms);
     if (revision == m_stackRevision) current->tickWidgets(dt_ms);
 
-    // 2. A polled batch belongs to its original scene. Once that scene exits,
-    // never deliver leftover shortcuts to it or to its replacement.
-    while (revision == m_stackRevision && input.hasEvents()) {
+    // Only deliver the batch to the controls the player could see.
+    while (input.hasEvents() && sameTarget()) {
         InputEvent event = input.nextEvent();
         if (input.processBindings(event)) continue;
-        if (revision != m_stackRevision) break;
+        if (!sameTarget()) break;
         current->routeInput(event);
     }
 
+    if (input.hasEvents()) input.clearEvents();
     if (revision != m_stackRevision) {
-        input.clearEvents();
         current = active();
         m_lastRendered = current;
         if (!current) return;

@@ -50,6 +50,9 @@ public:
 
     bool acceptsText() const { return m_acceptsText; }
 
+    // A widget can present a new set of actions without changing focus.
+    uint16_t inputRevision() const { return m_inputRevision; }
+
     bool isFocused() const { return m_focused; }
     void setFocused(bool f) {
         if (m_focused != f) {
@@ -99,6 +102,7 @@ protected:
     bool     m_focused   = false;
     bool     m_dirty       = true;
     bool     m_acceptsText = false;
+    uint16_t m_inputRevision = 0;
 };
 
 // ── Focus Chain ──────────────────────────────────────────────────

@@ -5,12 +5,14 @@
 #include "chess_zobrist.h"
 #include "esp_now_transport.h"
 #include "profile_storage.h"
+#include "pocket_queen.h"
 #include "puzzle_data.h"
 #include "terminal_reliability.h"
 #include <Arduino.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <new>
@@ -119,14 +121,13 @@ ChessScene::ChessScene() : Scene("chess") {}
 
 void ChessScene::setup() {
     // ── Status Bar ────────────────────────────────────────────────
-    m_statusBar.setBounds({0, 0, SCREEN_W, 12});
-    m_statusBar.setDrawSeparator(true);
+    m_statusBar.setBounds({0, 0, SCREEN_W, 15});
     addWidget(&m_statusBar);
 
     // ── Board Grid ────────────────────────────────────────────────
     m_boardGrid.setGridSize(8, 8);
     m_boardGrid.setCellSize(15, 15);
-    m_boardGrid.setBounds({0, 12, 120, 120});
+    m_boardGrid.setBounds({0, 15, 120, 120});
     m_boardGrid.setDrawBorder(false);
     m_boardGrid.setDrawGrid(false);
     m_boardGrid.setCellRenderer(renderCell);
@@ -144,21 +145,17 @@ void ChessScene::setup() {
 
     // ── Moves Label ───────────────────────────────────────────────
     updateMovesLabel();
-    m_movesLabel.setBounds({120, 12, 120, 10});
-    m_movesLabel.setAlign(Label::Align::Center);
-    m_movesLabel.setDrawBg(true);
+    m_movesLabel.setBounds({120, 15, 120, 15});
     addWidget(&m_movesLabel);
 
     // ── Move History List ─────────────────────────────────────────
-    m_moveList.setBounds({120, 22, 120, 101});
+    m_moveList.setBounds({120, 30, 120, 89});
+    m_moveList.setItemHeight(11);
     m_moveList.setAutoScroll(true);
     addWidget(&m_moveList); // not focusable -- display only
 
     // ── Hint Bar ──────────────────────────────────────────────────
-    m_hintBar.setText("[U]ndo [Esc]Menu");
-    m_hintBar.setBounds({120, 123, 120, 12});
-    m_hintBar.setAlign(Label::Align::Center);
-    m_hintBar.setDrawBg(true);
+    m_hintBar.setBounds({120, 119, 120, 16});
     addWidget(&m_hintBar);
 
     // ── Promotion Modal ───────────────────────────────────────────
@@ -220,6 +217,10 @@ void ChessScene::onEnter() {
 
 void ChessScene::onTick(uint32_t dt_ms) {
     if (m_leavingToMenu) return;
+    if (m_networkNotice && static_cast<int32_t>(millis() - m_networkNoticeUntil) >= 0) {
+        m_networkNotice = nullptr;
+        m_hintBar.markDirty();
+    }
     const bool reviewingFinishedGame =
         m_uiState == UIState::Reviewing &&
         m_preReviewState == UIState::GameOver;
@@ -267,7 +268,7 @@ void ChessScene::onTick(uint32_t dt_ms) {
                     if (!m_deferredLocalTimeout) {
                         m_deferredLocalTimeout = true;
                         m_deferredFlaggedSide = flagged;
-                        m_statusBar.setRight("Confirming +15 sec");
+                        showNetworkNotice("Confirming +15 sec");
                     }
                 } else {
                     finishTimeout(flagged);
@@ -276,7 +277,7 @@ void ChessScene::onTick(uint32_t dt_ms) {
         }
     }
 
-    if (presentingFinishedGame && !m_resultRecorded &&
+    if (presentingFinishedGame && !m_resultRecorded && !m_resultDiscardPending &&
         !m_puzzleMode && m_resultOutcome != GameOutcome::None &&
         (millis() - m_lastResultSaveAttempt) >= 1000) {
         recordCompletedGame();
@@ -335,7 +336,7 @@ void ChessScene::onTick(uint32_t dt_ms) {
         (m_uiState == UIState::SelectPiece || timedExit) &&
         m_board.sideToMove() == m_aiColor && !m_moveAnim.active) {
         // Leave room for the final deadline poll, validation and clock commit.
-        // Under time pressure even the extra "Thinking..." frame can flag.
+        // Under time pressure even the extra "Thinking" frame can flag.
         constexpr uint32_t reserveMs = 2 * FRAME_TIME_MS;
         const bool timed = m_clock.enabled();
         const uint32_t left = timed ? m_clock.remainingMsAt(m_aiColor, millis()) : 0;
@@ -448,20 +449,16 @@ bool ChessScene::onInput(const InputEvent& event) {
     // Puzzle mode keys
     if (m_puzzleMode) {
         if (event.key == 'h' || event.key == 'H') {
-            // Hint: highlight solution source, then destination
-            if (m_puzzleSolutionStep < m_puzzleSolutionLen) {
+            // Never reveal the forced reply while waiting for autoplay.
+            if (!m_puzzleAutoPlayPending && !(m_puzzleSolutionStep & 1) &&
+                m_puzzleSolutionStep < m_puzzleSolutionLen) {
                 const Move& sol = m_puzzleSolution[m_puzzleSolutionStep];
-                if (m_puzzleHintLevel == 0) {
-                    m_boardGrid.clearAllFlags();
-                    updateBoardHighlights();
-                    m_boardGrid.setHighlighted(toGridCol(sol.from.col), toGridRow(sol.from.row), true);
-                    m_boardGrid.markDirty();
-                    m_puzzleHintLevel = 1;
-                } else {
-                    m_boardGrid.setHighlighted(toGridCol(sol.to.col), toGridRow(sol.to.row), true);
-                    m_boardGrid.markDirty();
-                    m_puzzleHintLevel = 2;
-                }
+                // Directional input is locked to the selected piece's moves.
+                if (m_selectedSquare.valid() && m_selectedSquare != sol.from)
+                    deselectPiece();
+                m_puzzleHintLevel = m_puzzleHintLevel ? 2 : 1;
+                m_boardGrid.markDirty();
+                m_moveList.markDirty();
             }
             return true;
         }
@@ -694,6 +691,7 @@ void ChessScene::cycleLegalMove() {
 }
 
 void ChessScene::newGame() {
+    m_networkNotice = nullptr;
     // Clear puzzle state (in case we're coming from puzzle mode)
     m_puzzleMode = false;
     m_puzzleAutoPlayPending = false;
@@ -709,6 +707,7 @@ void ChessScene::newGame() {
     m_resultOutcome = GameOutcome::None;
     m_termination = TerminationReason::None;
     m_resultRecorded = false;
+    m_resultDiscardPending = false;
     m_terminalSummaryReady = false;
     m_terminalJournaled = false;
     m_terminalSummary = GameSummary{};
@@ -800,7 +799,7 @@ void ChessScene::onCellAction(uint8_t gridCol, uint8_t gridRow) {
 void ChessScene::selectPiece(uint8_t col, uint8_t boardRow) {
     if (m_puzzleMode && (m_puzzleAutoPlayPending || (m_puzzleSolutionStep & 1))) return;
     if (localMoveBlockedByControl()) {
-        m_statusBar.setRight("Action confirming");
+        showNetworkNotice("Action confirming");
         return;
     }
 
@@ -893,7 +892,7 @@ void ChessScene::tryMove(uint8_t col, uint8_t boardRow) {
 void ChessScene::executeMove(const Move& move) {
     if (m_netMode == NetworkMode::Online && !m_applyingRemoteMove &&
         localMoveBlockedByControl()) {
-        m_statusBar.setRight("Action confirming");
+        showNetworkNotice("Action confirming");
         return;
     }
 
@@ -993,8 +992,12 @@ void ChessScene::executeMove(const Move& move) {
 
     // Update UI
     deselectPiece();
-    if (m_historyOverflow) rebuildMoveList();
-    else addMoveToList(sanBuf);
+    if (m_historyOverflow) {
+        rebuildMoveList();
+    } else {
+        addMoveToList(sanBuf, m_board);
+        m_moveList.scrollToBottom();
+    }
     updateStatusBar();
     updateBoardHighlights();
 
@@ -1155,10 +1158,10 @@ void ChessScene::updateStatusBar() {
     }
     // Left: whose turn / online status / AI status
     if (m_aiThinking) {
-        m_statusBar.setLeft("Thinking...");
+        m_statusBar.setLeft("Thinking");
     } else if (m_netMode == NetworkMode::Online) {
         const char* turn = (m_board.sideToMove() == m_localColor)
-                          ? "Your turn" : "Waiting...";
+                          ? "Your turn" : "Waiting";
         m_statusBar.setLeft(turn);
     } else if (m_aiDifficulty != AIDifficulty::None) {
         const char* turn = (m_board.sideToMove() == m_aiColor)
@@ -1169,26 +1172,13 @@ void ChessScene::updateStatusBar() {
         m_statusBar.setLeft(turn);
     }
 
-    // Center: timer display OR move number + variant indicator
-    char moveBuf[32];
-    if (m_timeControl != TimeControl::None) {
-        // Show both clocks
-        char wBuf[8], bBuf[8];
-        const uint32_t now = millis();
-        formatTime(wBuf, sizeof(wBuf),
-                   m_clock.remainingMsAt(PieceColor::White, now));
-        formatTime(bBuf, sizeof(bBuf),
-                   m_clock.remainingMsAt(PieceColor::Black, now));
-        bool whiteTurn = (m_board.sideToMove() == PieceColor::White);
-        snprintf(moveBuf, sizeof(moveBuf), "%s%s %s%s",
-                 whiteTurn ? ">" : " ", wBuf,
-                 whiteTurn ? " " : ">", bBuf);
-    } else {
-        const char* varTag = "";
-        if (m_variant == ChessVariant::Chess960) varTag = " [960]";
+    // Timed games paint two separate clock faces in the center slot.
+    char moveBuf[24] = {};
+    if (!m_clock.enabled()) {
+        const char* varTag = m_variant == ChessVariant::Chess960 ? " [960]" : "";
         uint8_t fiftyClock = m_board.halfmoveClock() / 2;
         if (fiftyClock > 0) {
-            snprintf(moveBuf, sizeof(moveBuf), "Move %d%s 50m:%d",
+            snprintf(moveBuf, sizeof(moveBuf), "Move %d%s  %d/50",
                      m_board.fullmoveNumber(), varTag, fiftyClock);
         } else {
             snprintf(moveBuf, sizeof(moveBuf), "Move %d%s",
@@ -1205,33 +1195,21 @@ void ChessScene::updateStatusBar() {
     } else if (ChessRules::isInCheck(m_board, m_board.sideToMove())) {
         m_statusBar.setRight("Check!");
     } else {
-        // Show cursor board coordinate (e.g. "e4")
-        uint8_t bc = toBoardCol(m_boardGrid.cursorCol());
-        uint8_t br = toBoardRow(m_boardGrid.cursorRow());
-        char posBuf[4];
-        posBuf[0] = 'a' + bc;
-        posBuf[1] = '1' + br;
-        posBuf[2] = '\0';
+        const Square cursor{toBoardCol(m_boardGrid.cursorCol()),
+                            toBoardRow(m_boardGrid.cursorRow())};
+        char posBuf[6] = {cursor.file(), cursor.rank()};
+        if (m_selectedSquare.valid() && cursor != m_selectedSquare) {
+            snprintf(posBuf, sizeof(posBuf), "%c%c>%c%c", m_selectedSquare.file(),
+                     m_selectedSquare.rank(), cursor.file(), cursor.rank());
+        }
         m_statusBar.setRight(posBuf);
     }
 }
 
 void ChessScene::updateHintBar() {
-    if (m_uiState == UIState::Reviewing) {
-        m_hintBar.setText("Arrows:ply Esc:back");
-    } else if (m_uiState == UIState::ShowMoves) {
-        m_hintBar.setText("Spc:Next Esc/Del:X");
-    } else if (m_puzzleMode) {
-        m_hintBar.setText("H:Hint S:Skip I:Help");
-    } else if (m_netMode == NetworkMode::Online) {
-        m_hintBar.setText(m_clock.enabled()
-                              ? "D:Draw G:+15 R:Res"
-                              : "D:Draw R:Res H:Help");
-    } else {
-        m_hintBar.setText(m_timeControl == TimeControl::None
-                              ? "U:Undo V:View H:Help"
-                              : "H:Help Esc:Menu");
-    }
+    m_hintBar.markDirty();
+    // The opening prompt also changes when a piece is picked up or released.
+    if (m_moveList.itemCount() <= 5) m_moveList.markDirty();
 }
 
 void ChessScene::updateMovesLabel() {
@@ -1261,6 +1239,7 @@ void ChessScene::showHelpModal() {
     }
 
     m_actionModal.clearButtons();
+    m_actionModal.setStyle(Modal::Style::Controls);
     m_actionModal.setTitle("Controls");
     if (m_puzzleMode) {
         m_actionModal.setMessage(
@@ -1293,6 +1272,10 @@ void ChessScene::updateBoardHighlights() {
 
     // Show selected piece
     if (!isNoSquare(m_selectedSquare)) {
+        // Picking another piece dismisses both the prompt and its markers.
+        if (m_puzzleMode && m_puzzleHintLevel && m_puzzleSolutionStep < m_puzzleSolutionLen &&
+            m_selectedSquare != m_puzzleSolution[m_puzzleSolutionStep].from)
+            m_puzzleHintLevel = 0;
         m_boardGrid.setSelected(toGridCol(m_selectedSquare.col), toGridRow(m_selectedSquare.row), true);
     }
 
@@ -1306,26 +1289,21 @@ void ChessScene::updateBoardHighlights() {
     m_boardGrid.markDirty();
 }
 
-void ChessScene::addMoveToList(const char* san) {
-    // After the move is executed, sideToMove has already switched.
-    // So if it's now black's turn, white just moved (start a new line).
-    // If it's now white's turn, black just moved (append to existing line).
-    if (m_board.sideToMove() == PieceColor::Black) {
-        // White just moved — create new entry
-        char line[32];
-        snprintf(line, sizeof(line), "%d. %s", m_board.fullmoveNumber(), san);
+void ChessScene::addMoveToList(const char* san, const ChessBoard& positionAfter) {
+    // White opens a row, Black completes it. A puzzle or a retained history
+    // window may instead begin with Black's half of a move.
+    char line[List::MAX_ITEM_LEN];
+    const int count = m_moveList.itemCount();
+    if (positionAfter.sideToMove() == PieceColor::Black) {
+        snprintf(line, sizeof(line), "%d. %s", positionAfter.fullmoveNumber(), san);
         m_moveList.addItem(line);
+    } else if (count) {
+        snprintf(line, sizeof(line), "%s %s", m_moveList.getItem(count - 1), san);
+        m_moveList.setItem(count - 1, line);
     } else {
-        // Black just moved — append to the last entry
-        if (m_moveList.itemCount() > 0) {
-            char line[32];
-            const char* existing = m_moveList.getItem(m_moveList.itemCount() - 1);
-            snprintf(line, sizeof(line), "%s %s", existing, san);
-            m_moveList.setItem(m_moveList.itemCount() - 1, line);
-        }
+        snprintf(line, sizeof(line), "%d... %s", positionAfter.fullmoveNumber() - 1, san);
+        m_moveList.addItem(line);
     }
-
-    m_moveList.scrollToBottom();
 }
 
 void ChessScene::checkGameEnd(bool notifyPeer,
@@ -1591,6 +1569,7 @@ void ChessScene::requestExitToMenu() {
     m_clockPausedForExit = false;
 
     m_exitModal.clearButtons();
+    m_exitModal.setStyle(Modal::Style::Warning);
     m_exitModal.setTitle("Leave game?");
     m_exitModal.setMessage("Current game will be discarded.");
     m_exitModal.setEscapeCallback([this]() { cancelExitToMenu(); });
@@ -1638,6 +1617,7 @@ void ChessScene::leaveToMenu(bool discardUnsavedResult) {
             const bool different = status == ChessStorage::ClearStatus::DifferentGame;
             Modal& dialog = discardUnsavedResult ? m_actionModal : m_exitModal;
             dialog.clearButtons();
+            dialog.setStyle(Modal::Style::Warning);
             dialog.setTitle("Save retained");
             if (different) {
                 // The player confirmed departure. Stop all turn processing
@@ -1751,6 +1731,16 @@ void ChessScene::quitUnfinishedOnlineGame() {
         m_lastControlSendTime = millis();
     }
     if (m_clock.isRunning()) m_clock.pause(millis());
+    // The clock may expire between this frame's tick and confirming Quit.
+    // Never put a resignation on the wire ahead of our own flag.
+    if (m_clock.hasFlaggedSide() && m_clock.flaggedSide() == m_localColor) {
+        if (!m_timeGiftPending) {
+            finishTimeout(m_localColor);
+            return;
+        }
+        m_deferredLocalTimeout = true;
+        m_deferredFlaggedSide = m_localColor;
+    }
     m_disconnectShown = false;
     m_resignationPending = true;
     const GameOutcome outcome = m_localColor == PieceColor::White
@@ -1761,6 +1751,7 @@ void ChessScene::quitUnfinishedOnlineGame() {
 
 void ChessScene::showPendingResignation() {
     m_actionModal.clearButtons();
+    m_actionModal.setStyle(Modal::Style::Network);
     m_actionModal.setTitle("Resigning");
     m_actionModal.setMessage("Waiting for opponent receipt.");
     m_actionModal.setEscapeCallback([]() {});
@@ -1769,10 +1760,15 @@ void ChessScene::showPendingResignation() {
 }
 
 void ChessScene::showUnsavedResultModal(bool online) {
+    // A retry could commit the result while the player is deciding or while
+    // a failed discard waits for another erase attempt. Only Stay resumes it.
+    m_resultDiscardPending = true;
     m_actionModal.clearButtons();
+    m_actionModal.setStyle(Modal::Style::Warning);
     m_actionModal.setTitle("Result Not Saved");
     m_actionModal.setMessage("Storage is unavailable. Discard this result?");
     auto stay = [this]() {
+        m_resultDiscardPending = false;
         m_actionModal.hide();
         if (m_uiState == UIState::Reviewing &&
             m_preReviewState == UIState::GameOver) {
@@ -1806,6 +1802,13 @@ void ChessScene::showGameOverModal(const char* title, const char* message) {
     m_clockPausedForReview = false;
 
     m_gameOverModal.clearButtons();
+    const bool sharedBoard = m_netMode == NetworkMode::Local &&
+                             m_aiDifficulty == AIDifficulty::None;
+    const bool whiteWon = m_resultOutcome == GameOutcome::WhiteWin;
+    const bool decisive = whiteWon || m_resultOutcome == GameOutcome::BlackWin;
+    if (decisive && (sharedBoard || whiteWon == (m_localColor == PieceColor::White))) {
+        m_gameOverModal.setStyle(Modal::Style::Result);
+    }
     m_gameOverModal.setTitle(title);
     m_gameOverModal.setMessage(message);
 
@@ -1846,183 +1849,377 @@ static const uint16_t* spriteForPiece(const Piece& p) {
     return (p.color == PieceColor::White) ? SPRITES_WHITE[idx] : SPRITES_BLACK[idx];
 }
 
+// ── In-game scorebook and clocks ──────────────────────────────────
+
+namespace {
+void badge(Canvas& c, int x, int y, int w, int h, uint16_t color) {
+    c.fillRect(x + 1, y, w - 2, h, color);
+    c.fillRect(x, y + 1, w, h - 2, color);
+}
+
+void centered(Canvas& c, int x, int y, const char* text, uint16_t color) {
+    c.drawText(x - c.textWidth(text) / 2, y, text, color);
+}
+
+struct Shortcut { const char* key; const char* action; };
+void shortcuts(Canvas& c, const Theme& t, int y, std::initializer_list<Shortcut> keys) {
+    int width = 0;
+    for (const auto& k : keys) width += c.textWidth(k.key) + c.textWidth(k.action) + 8;
+    const int gap = (c.width() - width) / (int(keys.size()) + 1);
+    int x = gap;
+    for (const auto& k : keys) {
+        const int w = c.textWidth(k.key) + 5;
+        badge(c, x, y + 1, w, 10, t.fgSecondary);
+        badge(c, x, y, w, 10, t.fgPrimary);
+        c.drawText(x + 3, y + 2, k.key, t.bgPrimary);
+        x += w + 3;
+        c.drawText(x, y + 2, k.action, t.fgPrimary);
+        x += c.textWidth(k.action) + gap;
+    }
+}
+} // namespace
+
+void ChessScene::drawStatus(Canvas& c, const Theme& t) const {
+    const bool review = m_uiState == UIState::Reviewing;
+    const bool timed = !review && m_clock.enabled();
+    const bool white = (review ? m_reviewBoard : m_board).sideToMove() == PieceColor::White;
+    const char* left = m_statusBar.left();
+    const char* center = m_statusBar.center();
+    const char* right = m_statusBar.right();
+    const int leftW = c.textWidth(left) + 20;
+    const int rightW = c.textWidth(right) + 12;
+    const int rightX = c.width() - rightW;
+    const int desired = timed ? 100 : review ? 64 : c.textWidth(center);
+    const bool compact = leftW + desired + 6 > rightX;
+    c.fill(t.bgPrimary);
+
+    // Preserve the message and clock pair when a long network notice arrives.
+    const int turnW = compact ? 16 : leftW;
+    const uint16_t ink = white ? t.bgPrimary : t.fgPrimary;
+    badge(c, 0, 0, turnW, 14, white ? t.fgPrimary : t.bgTertiary);
+    static constexpr uint8_t pawn[] = {0x38,0x7C,0x7C,0x38,0x7C,0x38,0x38,0x7C,0xFE};
+    c.drawBitmap1Bit(4, 2, pawn, 7, 9, ink);
+    if (!compact) c.drawText(15, 3, left, ink);
+    c.drawHLine(1, 13, turnW - 2, t.accent);
+
+    const bool alert = !strcmp(right, "Check!") || !strcmp(right, "Try again") ||
+                       !strcmp(right, "Save failed");
+    badge(c, rightX, 1, rightW, 12, alert ? t.error : t.bgSecondary);
+    c.drawText(rightX + 6, 3, right, alert ? t.bgPrimary : t.accent);
+
+    const int clockW = std::min(49, (rightX - turnW - 4) / 2);
+    const int centerW = timed ? 2 * clockW + 2 : desired;
+    if (turnW + centerW > rightX) return;
+    const int pad = std::min(4, (rightX - turnW - centerW) / 2);
+    const bool versus = m_aiDifficulty != AIDifficulty::None || m_netMode == NetworkMode::Online;
+    const int preferred = timed && versus ? 80 : (c.width() - centerW) / 2;
+    const int x = std::max(turnW + pad, std::min(preferred, rightX - centerW - pad));
+    if (timed) {
+        const uint32_t now = millis();
+        for (int i = 0; i < 2; ++i) {
+            const auto side = i ? PieceColor::Black : PieceColor::White;
+            const bool active = m_board.sideToMove() == side;
+            const uint32_t ms = m_clock.remainingMsAt(side, now);
+            const uint16_t color = ms < 10000 ? t.error : t.accent;
+            const int cx = x + i * (clockW + 2);
+            badge(c, cx, 0, clockW, 14, active ? color : t.bgSecondary);
+            char time[10];
+            formatTime(time, sizeof(time), ms);
+            if (c.textWidth(time) > clockW)
+                snprintf(time, sizeof(time), "%lum", static_cast<unsigned long>(ms / 60000));
+            const uint16_t digits = active ? t.bgPrimary : ms < 10000 ? t.error : t.fgPrimary;
+            if (c.textWidth(time) + 14 <= clockW) {
+                c.drawText(cx + 4, 3, i ? "B" : "W", active ? t.bgPrimary : t.fgSecondary);
+                centered(c, cx + clockW / 2 + 6, 3, time, digits);
+            } else {
+                centered(c, cx + clockW / 2, 3, time, digits);
+            }
+            if (active) c.drawHLine(cx + 4, 11, 5, t.bgPrimary);
+        }
+    } else if (review) {
+        const int filled = m_historyCount ? m_reviewIndex * 60 / m_historyCount : 0;
+        c.fillRect(x + 2, 6, 60, 3, t.bgTertiary);
+        c.fillRect(x + 2, 6, filled, 3, t.success);
+        c.fillRect(x + filled, 4, 4, 7, t.accent);
+    } else {
+        c.drawText(x, 3, center, t.fgPrimary);
+    }
+}
+
+void ChessScene::drawHeading(Canvas& c, const Theme& t) const {
+    c.fill(t.bgSecondary);
+    static constexpr uint8_t ledger[] = {0x7F,0x41,0xDD,0x41,0xDD,0x41,0xDD,0x41,0x7F};
+    c.drawBitmap1Bit(5, 3, ledger, 8, 9, t.accent);
+    c.drawText(17, 4, m_movesLabel.text(), t.fgPrimary);
+    if (m_netMode == NetworkMode::Online && m_uiState != UIState::Reviewing) return;
+    const char* mode = m_puzzleMode ? (m_boardFlipped ? "Black" : "White")
+                     : m_netMode == NetworkMode::Online ? "Online"
+                     : m_aiDifficulty == AIDifficulty::Hard ? "AI Hard"
+                     : m_aiDifficulty == AIDifficulty::Medium ? "AI Medium"
+                     : m_aiDifficulty == AIDifficulty::Easy ? "AI Easy" : "Local";
+    c.drawText(c.width() - c.textWidth(mode) - 5, 4, mode, t.success);
+}
+
+void ChessScene::drawHistory(Canvas& c, const Theme& t) const {
+    c.fill(t.bgPrimary);
+    const int count = m_moveList.itemCount();
+    const bool review = m_uiState == UIState::Reviewing;
+    const bool selected = m_uiState == UIState::ShowMoves;
+    const bool waiting = (m_aiDifficulty != AIDifficulty::None && m_board.sideToMove() == m_aiColor)
+                      || (m_netMode == NetworkMode::Online && m_board.sideToMove() != m_localColor)
+                      || (m_puzzleMode && m_puzzleAutoPlayPending);
+    const bool hint = m_puzzleMode && m_puzzleHintLevel && m_puzzleSolutionStep < m_puzzleSolutionLen;
+    char prompt[24] = {};
+    if (hint) {
+        const Move& move = m_puzzleSolution[m_puzzleSolutionStep];
+        if (m_puzzleHintLevel == 1)
+            snprintf(prompt, sizeof(prompt), "Start on %c%c", move.from.file(), move.from.rank());
+        else
+            snprintf(prompt, sizeof(prompt), "%c%c to %c%c", move.from.file(), move.from.rank(),
+                     move.to.file(), move.to.rank());
+    } else if (m_lastFrom.valid() && m_lastTo.valid()) {
+        snprintf(prompt, sizeof(prompt), "Last  %c%c > %c%c", m_lastFrom.file(), m_lastFrom.rank(),
+                 m_lastTo.file(), m_lastTo.rank());
+    }
+    if (!count) {
+        static constexpr uint8_t glint[] = {0x20,0x20,0xF8,0x20,0x20};
+        c.drawBitmap1Bit(29, 18, glint, 5, 5, t.accent);
+        c.drawBitmap1Bit(83, 10, glint, 5, 5, t.success);
+        c.drawBitmap1Bit(90, 26, glint, 5, 5, t.accent);
+        c.drawHLine(31, 40, 58, t.bgTertiary);
+        c.drawHLine(38, 41, 44, t.bgSecondary);
+        PocketQueen::draw(c, 60, 40 - PocketQueen::Height);
+        if (review) {
+            centered(c, 60, 49, "No moves played", t.fgPrimary);
+            return;
+        }
+        centered(c, 60, 49, hint ? prompt : waiting ? "Waiting for move" :
+                 selected ? "Pick a square" : "Pick a piece", t.accent);
+        if (waiting) centered(c, 60, 67, "You play Black", t.fgSecondary);
+        else shortcuts(c, t, 65, {{"Enter", selected ? "Move" : "Select"}});
+        return;
+    }
+
+    constexpr int whiteX = 46, blackX = 92;
+    centered(c, 12, 3, "#", t.fgSecondary);
+    centered(c, whiteX, 3, "White", t.fgSecondary);
+    centered(c, blackX, 3, "Black", t.fgSecondary);
+    const int first = m_moveList.scrollOffset();
+    const int rows = std::min(7, count - first);
+    const bool activeBlack = (review ? m_reviewBoard : m_board).sideToMove() == PieceColor::White;
+    for (int i = 0; i < rows; ++i) {
+        const int row = first + i;
+        const int y = 12 + i * 11;
+        const bool active = row == m_moveList.selected() && (!review || m_reviewIndex);
+        if (active || (row % 2 == 0)) c.fillRect(2, y, 115, 11, t.bgSecondary);
+        if (active) badge(c, (activeBlack ? blackX : whiteX) - 22, y, 45, 11, t.accent);
+
+        // Stored SAN uses "12. e4 e5" or "12... e5" for a Black-first line.
+        char line[List::MAX_ITEM_LEN];
+        std::strcpy(line, m_moveList.getItem(row));
+        char* dot = std::strchr(line, '.');
+        if (!dot) continue;
+        *dot = 0;
+        const char* white = "";
+        const char* black = "";
+        if (dot[1] == '.') {
+            black = dot + 4;
+        } else {
+            white = dot + 2;
+            if (char* gap = std::strchr(dot + 2, ' ')) {
+                *gap = 0;
+                black = gap + 1;
+            }
+        }
+        centered(c, 12, y + 2, line, active ? t.accent : t.fgSecondary);
+        centered(c, whiteX, y + 2, white, active && !activeBlack ? t.bgPrimary : t.fgPrimary);
+        centered(c, blackX, y + 2, black, active && activeBlack ? t.bgPrimary : t.fgPrimary);
+    }
+    if (count > rows) {
+        const int height = std::max(4, 77 * rows / count);
+        c.fillRect(118, 12 + (77 - height) * first / (count - rows), 2, height, t.success);
+    } else if (rows <= 5 && !review) {
+        if (rows <= 4) centered(c, 60, 61, prompt, hint ? t.accent : t.success);
+        if (waiting) centered(c, 60, 75, "Waiting for move", t.fgSecondary);
+        else shortcuts(c, t, 73, {{"Enter", selected ? "Move" : "Select"}});
+    }
+}
+
+// Leave the clock slots in place and keep brief feedback on screen across
+// status updates. Callers supply literals that fit the 120-pixel hint bar.
+void ChessScene::showNetworkNotice(const char* message) {
+    m_networkNotice = message;
+    m_networkNoticeUntil = millis() + 1600;
+    m_hintBar.markDirty();
+}
+
+void ChessScene::drawHints(Canvas& c, const Theme& t) const {
+    c.fill(t.bgSecondary);
+    if (m_netMode == NetworkMode::Online && m_networkNotice && m_uiState != UIState::Reviewing) {
+        centered(c, 60, 4, m_networkNotice, t.accent);
+        return;
+    }
+    if (m_uiState == UIState::Reviewing) {
+        if (m_historyCount) shortcuts(c, t, 2, {{"<>","Step"}, {"Esc","Back"}});
+        else shortcuts(c, t, 2, {{"Esc","Back"}});
+    } else if (m_uiState == UIState::ShowMoves) {
+        shortcuts(c, t, 2, {{"Spc","Next"}, {"Esc","Cancel"}});
+    } else if (m_puzzleMode) {
+        shortcuts(c, t, 2, {{"H","Hint"}, {"S","Skip"}, {"I","Help"}});
+    } else if (m_netMode == NetworkMode::Online) {
+        if (m_clock.enabled()) shortcuts(c, t, 2, {{"D","Draw"}, {"G","+15"}, {"R","Resign"}});
+        else shortcuts(c, t, 2, {{"D","Draw"}, {"R","Resign"}, {"H","Help"}});
+    } else if (m_clock.enabled() || !m_historyCount) {
+        shortcuts(c, t, 2, {{"H","Help"}, {"Esc","Menu"}});
+    } else {
+        shortcuts(c, t, 2, {{"U","Undo"}, {"V","View"}, {"H","Help"}});
+    }
+}
+
 // ── Cell Renderer ─────────────────────────────────────────────────
 
-void ChessScene::renderCell(Canvas& canvas, uint8_t col, uint8_t gridRow,
-                             int16_t cx, int16_t cy, uint8_t cellW, uint8_t cellH,
-                             Grid::CellState state, const Theme& theme, void* ctx) {
-    ChessScene* self = static_cast<ChessScene*>(ctx);
-    uint8_t boardCol = self->toBoardCol(col);
-    uint8_t boardRow = self->toBoardRow(gridRow);
-
-    // ── Animation state for this cell ────────────────────────────
-    const auto& anim = self->m_moveAnim;
-    bool isAnimFrom = anim.active && cx == anim.fromPx && cy == anim.fromPy;
-    bool isAnimTo   = anim.active && cx == anim.toPx   && cy == anim.toPy;
-
-    // ── Cell background ───────────────────────────────────────────
-    bool lightSquare = ((boardCol + boardRow) % 2 != 0);
-    uint16_t cellA = self->m_bwBoard ? HAL::rgb565(220, 220, 220) : theme.gridCellA;
-    uint16_t cellB = self->m_bwBoard ? HAL::rgb565(80,  80,  80)  : theme.gridCellB;
-    uint16_t cellBg = lightSquare ? cellA : cellB;
-
-    if (state.marked)    cellBg = theme.accentMuted;
-    if (state.highlight) cellBg = theme.gridHighlight;
-    if (state.selected)  cellBg = theme.accentActive;
-
-    // Capture flash
-    if (anim.active && anim.isCapture && isAnimTo) {
-        float t = (float)anim.elapsed / MoveAnim::DURATION_MS;
-        if (t < 0.3f) {
-            cellBg = theme.error;
-        }
+namespace {
+void drawPiece(Canvas& c, int x, int y, Piece piece, bool sprites) {
+    if (sprites) {
+        if (const uint16_t* sprite = spriteForPiece(piece))
+            c.drawBitmap565(x, y, sprite, CHESS_SPRITE_W, CHESS_SPRITE_H,
+                            CHESS_SPRITE_TRANSPARENT);
+        return;
     }
-
-    canvas.fillRect(cx, cy, cellW, cellH, cellBg);
-
-    // ── Valid move dot (on empty highlighted squares) ─────────────
-    const ChessBoard& displayBoard =
-        self->m_uiState == UIState::Reviewing
-            ? self->m_reviewBoard : self->m_board;
-    Piece piece = displayBoard.at(boardCol, boardRow);
-    if (state.highlight && piece.empty() && !state.selected) {
-        // Small dot in center
-        int16_t dotCx = cx + cellW / 2;
-        int16_t dotCy = cy + cellH / 2;
-        canvas.fillCircle(dotCx, dotCy, 2, theme.bgPrimary);
-    }
-
-    // ── Piece rendering (skip if this cell is part of slide animation) ──
-    bool skipPiece = isAnimFrom || isAnimTo;
-    if (!piece.empty() && !skipPiece) {
-        if (self->m_useSprites) {
-            const uint16_t* sprite = spriteForPiece(piece);
-            if (sprite) {
-                canvas.drawBitmap565(cx, cy, sprite,
-                                     CHESS_SPRITE_W, CHESS_SPRITE_H,
-                                     CHESS_SPRITE_TRANSPARENT);
+    // A custom double-size 5x5 alphabet leaves a full stroke around each
+    // letter, even on the bottom rank. Order follows PieceType (PNBRQK).
+    static constexpr uint8_t letters[][5] = {
+        {}, {30,17,30,16,16}, {17,25,21,19,17}, {30,17,30,17,30},
+        {30,17,30,18,17}, {14,17,17,21,15}, {17,18,28,18,17}
+    };
+    const auto index = static_cast<uint8_t>(piece.type);
+    if (index >= sizeof(letters) / sizeof(letters[0])) return;
+    const auto& glyph = letters[index];
+    for (int stroke = 1; stroke >= 0; --stroke) {
+        const bool white = piece.color == PieceColor::White;
+        const uint16_t color = (stroke ? !white : white) ? 0xFFFF : 0;
+        for (int row = 0; row < 5; ++row) {
+            for (int col = 0; col < 5; ++col) {
+                if (glyph[row] & (16 >> col))
+                    c.fillRect(x + 3 + 2*col - stroke, y + 3 + 2*row - stroke,
+                               2 + 2*stroke, 2 + 2*stroke, color);
             }
-        } else {
-            char ch = piece.typeChar();
-            uint8_t scale = 2;
-            uint16_t charW = FONT_CHAR_W * scale;
-            uint16_t charH = FONT_CHAR_H * scale;
-            int16_t px = cx + (cellW - charW) / 2;
-            int16_t py = cy + (cellH - charH) / 2;
-            if (py < cy + 1) py = cy + 1;
+        }
+    }
+}
 
-            uint16_t fillColor, outlineColor;
-            if (piece.color == PieceColor::White) {
-                fillColor = HAL::rgb565(255, 255, 255);
-                outlineColor = HAL::rgb565(0, 0, 0);
-            } else {
-                fillColor = HAL::rgb565(30, 30, 30);
-                outlineColor = HAL::rgb565(200, 200, 200);
+// Compact 3x5 file/rank glyphs leave room for a legal target in the center.
+void drawCoordinate(Canvas& c, int x, int y, int index, uint16_t ink) {
+    static constexpr uint8_t glyphs[][5] = {
+        {2,5,7,5,5}, {6,5,6,5,6}, {3,4,4,4,3}, {6,5,5,5,6},
+        {7,4,6,4,7}, {7,4,6,4,4}, {3,4,5,5,3}, {5,5,7,5,5},
+        {2,6,2,2,7}, {7,1,7,4,7}, {7,1,7,1,7}, {5,5,7,1,1},
+        {7,4,7,1,7}, {7,4,7,5,7}, {7,1,1,2,2}, {7,5,7,5,7},
+    };
+    for (int r = 0; r < 5; ++r)
+        for (int i = 0; i < 3; ++i)
+            if (glyphs[index][r] & (4 >> i)) c.setPixel(x + i, y + r, ink);
+}
+} // namespace
+
+void ChessScene::renderCell(Canvas& c, uint8_t col, uint8_t gridRow,
+                            int16_t x, int16_t y, uint8_t w, uint8_t h,
+                            Grid::CellState state, const Theme& t, void* ctx) {
+    const auto& scene = *static_cast<const ChessScene*>(ctx);
+    const bool review = scene.m_uiState == UIState::Reviewing;
+    const auto& board = review ? scene.m_reviewBoard : scene.m_board;
+    const Square square{scene.toBoardCol(col), scene.toBoardRow(gridRow)};
+    const Piece piece = board.at(square.col, square.row);
+    const bool cursor = state.cursor && !review && !scene.m_promotionModal.isVisible()
+                     && !scene.m_gameOverModal.isVisible() && !scene.m_exitModal.isVisible();
+    // Derive hint markers from the same state as the scorebook. Rebuilding
+    // legal destinations on selection or Escape must not erase the hint.
+    const Move* hint = scene.m_puzzleMode && scene.m_puzzleHintLevel &&
+                       scene.m_puzzleSolutionStep < scene.m_puzzleSolutionLen
+        ? &scene.m_puzzleSolution[scene.m_puzzleSolutionStep] : nullptr;
+    const bool hintedTo = hint && scene.m_puzzleHintLevel == 2 && hint->to == square;
+    const bool target = (state.highlight || hintedTo) && !state.selected;
+    const bool inCheck = piece.type == PieceType::King && piece.color == board.sideToMove()
+                      && ChessRules::isInCheck(board, piece.color);
+    const auto& anim = scene.m_moveAnim;
+    const bool slidingFrom = anim.active && x == anim.fromPx && y == anim.fromPy;
+    const bool slidingTo = anim.active && x == anim.toPx && y == anim.toPy;
+
+    const bool light = (square.col + square.row) % 2;
+    const uint16_t a = scene.m_bwBoard ? HAL::rgb565(235, 235, 235) : t.gridCellA;
+    const uint16_t b = scene.m_bwBoard ? HAL::rgb565(90, 90, 90) : t.gridCellB;
+    uint16_t bg = light ? a : b;
+    if (state.marked) bg = light ? HAL::rgb565(255, 217, 102) : HAL::rgb565(228, 172, 72);
+    if ((target && !piece.empty()) || (hint && hint->from == square)) bg = t.success;
+    if (cursor) bg = t.gridCursor;
+    if (state.selected) bg = t.accentActive;
+    if (inCheck || (slidingTo && anim.isCapture && anim.elapsed < 75)) bg = t.error;
+    c.fillRect(x, y, w, h, bg);
+
+    if (state.marked && !target && !state.selected) {
+        // The paired marks remain visible through a pass-and-play board flip.
+        c.drawHLine(x + 4, y + h - 1, 7, t.bgSecondary);
+        if (piece.empty()) c.drawRect(x + 5, y + 5, 5, 5, t.bgSecondary);
+    }
+    if (piece.empty() && !cursor) {
+        const uint16_t ink = light || state.marked ? t.bgSecondary : a;
+        if (gridRow == 7) drawCoordinate(c, x + w - 4, y + h - 6, square.col, ink);
+        if (!col) drawCoordinate(c, x + 1, y + 1, 8 + square.row, ink);
+    }
+    // Keep the full piece silhouette visible between the four cursor brackets.
+    if (cursor || state.selected) {
+        for (int i = 0; i < 4; ++i) {
+            c.drawHLine(x + ((i & 1) ? w - 5 : 0), y + ((i & 2) ? h - 1 : 0), 5, t.bgPrimary);
+            c.drawVLine(x + ((i & 1) ? w - 1 : 0), y + ((i & 2) ? h - 5 : 0), 5, t.bgPrimary);
+        }
+        if (cursor) c.drawRect(x + 1, y + 1, w - 2, h - 2, t.gridCursor);
+    }
+    if (!piece.empty() && !slidingFrom && !slidingTo) drawPiece(c, x, y, piece, scene.m_useSprites);
+
+    if (target) {
+        // An en passant target is empty. In Chess960 a castle can land on
+        // our rook. Use the board's capture semantics for both cases.
+        bool capture = !piece.empty() && piece.color != board.sideToMove();
+        for (uint16_t i = 0; !capture && i < scene.m_legalMoves.count; ++i) {
+            const auto& move = scene.m_legalMoves.moves[i];
+            if (move.to == square) capture = board.isCapture(move);
+        }
+        if (piece.empty()) {
+            c.fillCircle(x + 7, y + 7, 3, t.bgPrimary);
+            c.fillCircle(x + 7, y + 7, 1, capture ? t.error : t.success);
+        }
+        if (capture) {
+            for (int i = 0; i < 4; ++i) {
+                const int left = x + ((i & 1) ? w - 1 : 0);
+                const int top = y + ((i & 2) ? h - 1 : 0);
+                for (int d = 0; d < 4; ++d) {
+                    const int cy = top + ((i & 2) ? -d : d);
+                    c.drawHLine(left - ((i & 1) ? 3 - d : 0), cy, 4 - d, t.error);
+                    c.setPixel(left + ((i & 1) ? d - 4 : 4 - d), cy, t.bgPrimary);
+                }
             }
-
-            char text[2] = {ch, '\0'};
-            canvas.drawText(px - 1, py, text, outlineColor, scale);
-            canvas.drawText(px + 1, py, text, outlineColor, scale);
-            canvas.drawText(px, py - 1, text, outlineColor, scale);
-            canvas.drawText(px, py + 1, text, outlineColor, scale);
-            canvas.drawText(px, py, text, fillColor, scale);
+            // The capture triangles cover the cursor brackets. Connect
+            // their inner outlines along all four edges on the focused cell.
+            if (cursor) {
+                for (int edge : {0, 1}) {
+                    c.drawHLine(x + 4, y + edge * (h - 1), w - 8, t.bgPrimary);
+                    c.drawVLine(x + edge * (w - 1), y + 4, h - 8, t.bgPrimary);
+                }
+            }
+        }
+        if (hintedTo && !cursor) {
+            c.drawVLine(x, y + 5, h - 10, t.bgPrimary);
+            c.drawVLine(x + w - 1, y + 5, h - 10, t.bgPrimary);
         }
     }
 
-    // ── Capture indicator (highlighted square with enemy piece) ───
-    if (state.highlight && !piece.empty() && !state.selected &&
-        piece.color != displayBoard.sideToMove()) {
-        // Draw corner triangles to indicate capture
-        // Top-left corner
-        for (int i = 0; i < 3; i++) {
-            canvas.drawHLine(cx, cy + i, 3 - i, theme.error);
-        }
-        // Top-right corner
-        for (int i = 0; i < 3; i++) {
-            canvas.drawHLine(cx + cellW - 3 + i, cy + i, 3 - i, theme.error);
-        }
-        // Bottom-left corner
-        for (int i = 0; i < 3; i++) {
-            canvas.drawHLine(cx, cy + cellH - 1 - i, 3 - i, theme.error);
-        }
-        // Bottom-right corner
-        for (int i = 0; i < 3; i++) {
-            canvas.drawHLine(cx + cellW - 3 + i, cy + cellH - 1 - i, 3 - i, theme.error);
-        }
-    }
-
-    // ── File/Rank labels (on empty edge cells only) ───────────────
-    if (piece.empty()) {
-        uint16_t labelColor = lightSquare ? cellB : cellA;
-
-        // File labels (a-h) in bottom-right of bottom row
-        if (gridRow == 7) {
-            char buf[2] = {(char)('a' + boardCol), '\0'};
-            canvas.drawText(cx + cellW - 6, cy + cellH - 8, buf, labelColor, 1);
-        }
-
-        // Rank labels (1-8) in top-left of left column
-        if (col == 0) {
-            char buf[2] = {(char)('1' + boardRow), '\0'};
-            canvas.drawText(cx + 1, cy + 1, buf, labelColor, 1);
-        }
-    }
-
-    // ── Cursor outline (only when no modal is covering the board) ─
-    if (state.cursor &&
-        !self->m_promotionModal.isVisible() &&
-        !self->m_gameOverModal.isVisible() &&
-        !self->m_exitModal.isVisible()) {
-        canvas.drawRect(cx, cy, cellW, cellH, theme.gridCursor);
-        if (cellW > 4 && cellH > 4) {
-            canvas.drawRect(cx + 1, cy + 1, cellW - 2, cellH - 2, theme.gridCursor);
-        }
-    }
-
-    // ── Sliding piece overlay (drawn on last cell so it's on top) ─
+    // The final cell paints the moving piece above all other squares.
     if (col == 7 && gridRow == 7 && anim.active) {
-        float t = (float)anim.elapsed / MoveAnim::DURATION_MS;
-        if (t > 1.0f) t = 1.0f;
-        // Ease-out quadratic: decelerates into destination
-        float eased = 1.0f - (1.0f - t) * (1.0f - t);
-
-        int16_t ax = anim.fromPx + (int16_t)((anim.toPx - anim.fromPx) * eased);
-        int16_t ay = anim.fromPy + (int16_t)((anim.toPy - anim.fromPy) * eased);
-
-        // Draw the sliding piece at interpolated position
-        if (self->m_useSprites) {
-            const uint16_t* asprite = spriteForPiece(anim.piece);
-            if (asprite) {
-                canvas.drawBitmap565(ax, ay, asprite,
-                                     CHESS_SPRITE_W, CHESS_SPRITE_H,
-                                     CHESS_SPRITE_TRANSPARENT);
-            }
-        } else {
-            Piece ap = anim.piece;
-            char ach = ap.typeChar();
-            uint8_t ascale = 2;
-            uint16_t acharW = FONT_CHAR_W * ascale;
-            uint16_t acharH = FONT_CHAR_H * ascale;
-            int16_t apx = ax + (cellW - acharW) / 2;
-            int16_t apy = ay + (cellH - acharH) / 2;
-            if (apy < ay + 1) apy = ay + 1;
-
-            uint16_t aFill, aOutline;
-            if (ap.color == PieceColor::White) {
-                aFill = HAL::rgb565(255, 255, 255);
-                aOutline = HAL::rgb565(0, 0, 0);
-            } else {
-                aFill = HAL::rgb565(30, 30, 30);
-                aOutline = HAL::rgb565(200, 200, 200);
-            }
-
-            char atxt[2] = {ach, '\0'};
-            canvas.drawText(apx - 1, apy, atxt, aOutline, ascale);
-            canvas.drawText(apx + 1, apy, atxt, aOutline, ascale);
-            canvas.drawText(apx, apy - 1, atxt, aOutline, ascale);
-            canvas.drawText(apx, apy + 1, atxt, aOutline, ascale);
-            canvas.drawText(apx, apy, atxt, aFill, ascale);
-        }
+        const float remaining = 1.0f - float(anim.elapsed) / MoveAnim::DURATION_MS;
+        const float eased = 1.0f - remaining * remaining;
+        drawPiece(c, anim.fromPx + int((anim.toPx - anim.fromPx) * eased),
+                  anim.fromPy + int((anim.toPy - anim.fromPy) * eased),
+                  anim.piece, scene.m_useSprites);
     }
 }
 
@@ -2041,34 +2238,11 @@ void ChessScene::rebuildMoveList() {
         bool isCapture = !m_history[i].captured.empty();
         char sanBuf[12];
         moveToSAN(sanBuf, sizeof(sanBuf), move, tempBoard, isCapture);
-
         tempBoard.makeMove(move);
-
-        // Check if this was white's or black's move
-        // After makeMove, side has switched. If now black's turn, white just moved.
-        if (tempBoard.sideToMove() == PieceColor::Black) {
-            // White just moved — new line
-            char line[32];
-            snprintf(line, sizeof(line), "%d. %s", tempBoard.fullmoveNumber(), sanBuf);
-            m_moveList.addItem(line);
-        } else {
-            // Black just moved — append
-            if (m_moveList.itemCount() > 0) {
-                char line[32];
-                const char* existing = m_moveList.getItem(m_moveList.itemCount() - 1);
-                snprintf(line, sizeof(line), "%s %s", existing, sanBuf);
-                m_moveList.setItem(m_moveList.itemCount() - 1, line);
-            } else {
-                char line[32];
-                snprintf(line, sizeof(line), "%d... %s", tempBoard.fullmoveNumber() - 1, sanBuf);
-                m_moveList.addItem(line);
-            }
-        }
+        addMoveToList(sanBuf, tempBoard);
     }
 
-    if (m_moveList.itemCount() > 0) {
-        m_moveList.scrollToBottom();
-    }
+    m_moveList.scrollToBottom();
 }
 
 // ── Persistence ──────────────────────────────────────────────────────
@@ -2209,6 +2383,7 @@ bool ChessScene::loadSavedGame() {
     m_resultOutcome = GameOutcome::None;
     m_termination = TerminationReason::None;
     m_resultRecorded = false;
+    m_resultDiscardPending = false;
     m_terminalSummaryReady = false;
     m_terminalJournaled = false;
     m_terminalSummary = GameSummary{};
@@ -2276,6 +2451,7 @@ void ChessScene::enterReviewMode() {
     }
     if (m_historyOverflow) {
         m_actionModal.clearButtons();
+        m_actionModal.setStyle(Modal::Style::Warning);
         m_actionModal.setTitle("Review Unavailable");
         m_actionModal.setMessage("This game exceeded the 250-ply review limit.");
         auto closeUnavailable = [this]() {
@@ -2392,10 +2568,8 @@ void ChessScene::reviewGoTo(uint8_t index) {
     }
     m_statusBar.setRight(evalBuf);
 
-    // Highlight current move in list
-    if (index > 0) {
-        m_moveList.setSelected((index - 1) / 2);
-    }
+    // At ply zero scroll to the first row, with no move highlighted.
+    m_moveList.setSelected(index ? (index - 1) / 2 : 0);
 
     m_boardGrid.markDirty();
 }
@@ -2464,10 +2638,11 @@ void ChessScene::setPuzzleMode(uint8_t puzzleIndex) {
         m_statusBar.setLeft("Puzzle");
         m_statusBar.setCenter("Unavailable");
         m_statusBar.setRight("Error");
-        m_hintBar.setText("");
+        m_hintBar.markDirty();
         m_movesLabel.setText("Puzzle");
 
         m_gameOverModal.clearButtons();
+        m_gameOverModal.setStyle(Modal::Style::Warning);
         m_gameOverModal.setTitle("Puzzle Error");
         m_gameOverModal.setMessage("Puzzle unavailable.");
         m_gameOverModal.addButton("Menu", [this]() {
@@ -2527,6 +2702,7 @@ bool ChessScene::flushPuzzleProgress() {
 void ChessScene::showPuzzleResult() {
     m_uiState = UIState::GameOver;
     m_gameOverModal.clearButtons();
+    m_gameOverModal.setStyle(Modal::Style::Result);
     m_gameOverModal.setTitle("Correct!");
     if (flushPuzzleProgress()) {
         char msg[32];
@@ -3075,7 +3251,7 @@ void ChessScene::pollNetwork() {
                             m_timeGiftPending = false;
                             m_pendingControl = ControlNetMsg{};
                             updateStatusBar();
-                            m_statusBar.setRight("Gave +15 sec");
+                            showNetworkNotice("Gave +15 sec");
                             finishDeferredTimeoutIfReady();
                             sendQueuedControl();
                         } else if (completesDraw) {
@@ -3150,6 +3326,19 @@ void ChessScene::pollNetwork() {
                             m_timeGiftPending &&
                             m_pendingControl.control ==
                                 NetControlType::TimeGift;
+                        if (rejectedTimeGift) {
+                            m_timeGiftPending = false;
+                            if (m_deferredLocalTimeout &&
+                                m_resultOutcome == GameOutcome::None) {
+                                // A rejected gift did not consume its ID. Use
+                                // it for the flag before a queued resignation
+                                // can be sent and committed by the peer.
+                                m_controlAwaitingAck = false;
+                                m_nextControlEventId = ack.eventId;
+                                finishDeferredTimeoutIfReady();
+                                break;
+                            }
+                        }
                         // GameEnd can legitimately beat its final move through
                         // the radio. Keep retrying until the board hashes match.
                         if (m_pendingControl.control !=
@@ -3180,14 +3369,16 @@ void ChessScene::pollNetwork() {
                             m_localDrawOfferEventId = 0;
                             m_localDrawOfferBoardHash = 0;
                             m_pendingControl = ControlNetMsg{};
-                            m_statusBar.setRight("Draw offer expired");
+                            showNetworkNotice("Draw offer expired");
                             sendQueuedControl();
                         } else if (m_pendingControl.control !=
                                    NetControlType::GameEnd) {
-                            if (m_pendingControl.control ==
-                                NetControlType::DrawOffer) {
-                                m_localDrawOfferEventId = 0;
-                                m_localDrawOfferBoardHash = 0;
+                            // A rejected gift or a same-position rejection
+                            // during a crossed quit leaves the ID available
+                            // for the next action, even if Quit comes later.
+                            if (rejectedTimeGift || (m_finishDrawOnAck &&
+                                ack.boardHash == m_pendingControl.boardHash)) {
+                                m_nextControlEventId = ack.eventId;
                             }
                             if (m_finishDrawOnAck) {
                                 m_finishDrawOnAck = false;
@@ -3202,10 +3393,6 @@ void ChessScene::pollNetwork() {
                             if (m_uiState != UIState::GameOver) {
                                 onConnectionLost("Action rejected");
                             }
-                        }
-                        if (rejectedTimeGift) {
-                            m_timeGiftPending = false;
-                            finishDeferredTimeoutIfReady();
                         }
                     }
                 }
@@ -3271,12 +3458,14 @@ void ChessScene::pollNetwork() {
         if (m_controlRetryCount == 25 && m_finishDrawOnAck &&
             !m_resignationPending) {
             m_actionModal.clearButtons();
+            m_actionModal.setStyle(Modal::Style::Network);
             m_actionModal.setTitle("Draw Pending");
             m_actionModal.setMessage("No confirmation yet.");
             auto keepWaitingForDraw = [this]() {
                 m_controlRetryCount = 0;
                 m_lastControlSendTime = millis();
                 m_actionModal.clearButtons();
+                m_actionModal.setStyle(Modal::Style::Network);
                 m_actionModal.setTitle("Draw Agreement");
                 m_actionModal.setMessage("Confirming with opponent...");
                 m_actionModal.setEscapeCallback([]() {});
@@ -3291,6 +3480,7 @@ void ChessScene::pollNetwork() {
             focusChain().focusWidget(&m_actionModal);
         } else if (hasTerminalGameEnd && promptForResult) {
             m_actionModal.clearButtons();
+            m_actionModal.setStyle(Modal::Style::Network);
             m_actionModal.setTitle("Result Pending");
             m_actionModal.setMessage(m_resignationPending
                 ? "Quit Anyway leaves this game unscored locally."
@@ -3585,6 +3775,10 @@ void ChessScene::onControlReceived(const ControlNetMsg& msg) {
                 m_localDrawOfferEventId != 0 &&
                 msg.relatedEventId == m_localDrawOfferEventId &&
                 msg.boardHash == m_localDrawOfferBoardHash;
+            // Our resignation might already be committed on the other board.
+            // Reject a crossed acceptance without consuming the ID so the
+            // peer can use it for a queued resignation of its own.
+            if (m_resignationPending) valid = false;
         }
     } else if (msg.control == NetControlType::TimeGift) {
         valid = valid && !m_resignationPending &&
@@ -3692,7 +3886,7 @@ void ChessScene::onControlReceived(const ControlNetMsg& msg) {
         if (m_resultOutcome != GameOutcome::None) {
             valid = m_resultOutcome == remoteOutcome &&
                     m_termination == remoteTermination;
-        } else if (m_resignationPending &&
+        } else if ((m_resignationPending || m_deferredLocalTimeout) &&
                    remoteTermination == TerminationReason::Resignation &&
                    m_board.sideToMove() == m_localColor) {
             valid = false;
@@ -3732,6 +3926,7 @@ void ChessScene::onControlReceived(const ControlNetMsg& msg) {
             if (m_uiState == UIState::GameOver) break;
             m_remoteDrawOfferEventId = msg.eventId;
             m_actionModal.clearButtons();
+            m_actionModal.setStyle(Modal::Style::Network);
             m_actionModal.setTitle("Draw Offer");
             m_actionModal.setMessage("Opponent offers a draw.");
             m_actionModal.setEscapeCallback([this, msg]() {
@@ -3766,6 +3961,7 @@ void ChessScene::onControlReceived(const ControlNetMsg& msg) {
                 m_lastLocalDrawAcceptEventId = m_pendingControl.eventId;
                 m_finishDrawOnAck = true;
                 m_actionModal.clearButtons();
+                m_actionModal.setStyle(Modal::Style::Network);
                 m_actionModal.setTitle("Draw Agreement");
                 m_actionModal.setMessage("Confirming with opponent...");
                 m_actionModal.setEscapeCallback([]() {});
@@ -3824,13 +4020,13 @@ void ChessScene::onControlReceived(const ControlNetMsg& msg) {
             m_localDrawOfferEventId = 0;
             m_localDrawOfferBoardHash = 0;
             if (m_uiState != UIState::GameOver) {
-                m_statusBar.setRight("Draw declined");
+                showNetworkNotice("Draw declined");
             }
             break;
 
         case NetControlType::TimeGift: {
             updateStatusBar();
-            m_statusBar.setRight("+15 seconds");
+            showNetworkNotice("+15 seconds");
             break;
         }
 
@@ -3838,10 +4034,10 @@ void ChessScene::onControlReceived(const ControlNetMsg& msg) {
             const uint32_t terminalNow = millis();
             const bool alreadyFinished =
                 m_resultOutcome != GameOutcome::None;
-            if (remoteTermination == TerminationReason::Agreement &&
-                m_finishDrawOnAck &&
-                m_pendingControl.control == NetControlType::DrawAccept &&
-                m_pendingControl.eventId == msg.relatedEventId) {
+            // Agreement has already been correlated above. An accepted
+            // competing result also retires the outstanding DrawAccept.
+            if (m_finishDrawOnAck &&
+                m_pendingControl.control == NetControlType::DrawAccept) {
                 m_controlAwaitingAck = false;
                 m_pendingControl = ControlNetMsg{};
                 m_finishDrawOnAck = false;
@@ -3870,15 +4066,16 @@ void ChessScene::onControlReceived(const ControlNetMsg& msg) {
 
 void ChessScene::offerDraw() {
     if (m_board.sideToMove() == m_localColor || m_awaitingAck) {
-        m_statusBar.setRight("Offer after move");
+        showNetworkNotice("Offer after move");
         return;
     }
     if (m_localDrawOfferEventId != 0 || m_controlAwaitingAck ||
         m_actionModal.isVisible()) {
-        m_statusBar.setRight("Offer pending");
+        showNetworkNotice("Offer pending");
         return;
     }
     m_actionModal.clearButtons();
+    m_actionModal.setStyle(Modal::Style::Network);
     m_actionModal.setTitle("Offer Draw?");
     m_actionModal.setMessage("Send a draw offer to your opponent?");
     m_actionModal.setEscapeCallback([this]() { closeActionModal(); });
@@ -3887,7 +4084,7 @@ void ChessScene::offerDraw() {
         if (sendControl(NetControlType::DrawOffer)) {
             m_localDrawOfferEventId = m_pendingControl.eventId;
             m_localDrawOfferBoardHash = m_pendingControl.boardHash;
-            m_statusBar.setRight("Draw offered");
+            showNetworkNotice("Draw offered");
         }
         focusChain().focusWidget(&m_boardGrid);
     });
@@ -3898,18 +4095,19 @@ void ChessScene::offerDraw() {
 
 void ChessScene::giveOpponentTime() {
     if (m_board.sideToMove() != m_localColor || m_awaitingAck) {
-        m_statusBar.setRight("Give time on your turn");
+        showNetworkNotice("Give on your turn");
         return;
     }
     if (m_localDrawOfferEventId != 0) {
-        m_statusBar.setRight("Resolve draw first");
+        showNetworkNotice("Resolve draw first");
         return;
     }
     if (m_controlAwaitingAck || m_actionModal.isVisible()) {
-        m_statusBar.setRight("Action pending");
+        showNetworkNotice("Action pending");
         return;
     }
     m_actionModal.clearButtons();
+    m_actionModal.setStyle(Modal::Style::Clock);
     m_actionModal.setTitle("Give +15 Seconds?");
     m_actionModal.setMessage("This cannot be undone.");
     m_actionModal.setEscapeCallback([this]() { closeActionModal(); });
@@ -3920,9 +4118,9 @@ void ChessScene::giveOpponentTime() {
                         static_cast<uint8_t>(recipient), 0, 0, 15000)) {
             m_timeGiftRecipient = recipient;
             m_timeGiftPending = true;
-            m_statusBar.setRight("Confirming +15 sec");
+            showNetworkNotice("Confirming +15 sec");
         } else {
-            m_statusBar.setRight("Could not send gift");
+            showNetworkNotice("Could not send gift");
         }
         focusChain().focusWidget(&m_boardGrid);
     });
@@ -3934,11 +4132,12 @@ void ChessScene::giveOpponentTime() {
 void ChessScene::confirmResign() {
     if (m_board.sideToMove() != m_localColor || m_awaitingAck ||
         m_controlAwaitingAck) {
-        m_statusBar.setRight("Resign on your turn");
+        showNetworkNotice("Resign on your turn");
         return;
     }
     if (m_actionModal.isVisible()) return;
     m_actionModal.clearButtons();
+    m_actionModal.setStyle(Modal::Style::Warning);
     m_actionModal.setTitle("Resign?");
     m_actionModal.setMessage("Give up this game?");
     m_actionModal.setEscapeCallback([this]() { closeActionModal(); });
@@ -4010,6 +4209,7 @@ void ChessScene::onConnectionLost(const char* message) {
     }
 
     m_actionModal.clearButtons();
+    m_actionModal.setStyle(Modal::Style::Warning);
     m_actionModal.setTitle("Disconnected");
     m_actionModal.setMessage(message ? message : "Lost connection");
 
@@ -4031,6 +4231,7 @@ void ChessScene::onConnectionLost(const char* message) {
         }
         if (m_finishDrawOnAck) {
             m_actionModal.clearButtons();
+            m_actionModal.setStyle(Modal::Style::Network);
             m_actionModal.setTitle("Draw Agreement");
             m_actionModal.setMessage("Confirming with opponent...");
             m_actionModal.setEscapeCallback([]() {});
@@ -4080,6 +4281,7 @@ void ChessScene::noteValidPeerPacket(uint32_t now) {
         // acknowledgement is retried. Do not expose an apparently playable
         // board merely because another valid packet restored liveness.
         m_actionModal.clearButtons();
+        m_actionModal.setStyle(Modal::Style::Network);
         m_actionModal.setTitle("Draw Agreement");
         m_actionModal.setMessage("Confirming with opponent...");
         m_actionModal.setEscapeCallback([]() {});

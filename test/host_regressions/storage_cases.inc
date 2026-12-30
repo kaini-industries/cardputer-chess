@@ -11,6 +11,7 @@ void solveAndReloadPuzzles() {
         scene.setPuzzleMode(index);
         scene.onEnter();
         CHECK(scene.m_puzzleMode);
+        const bool blackFirst = scene.m_board.sideToMove() == PieceColor::Black;
         for (int ply = 0; ply < scene.m_puzzleSolutionLen; ply += 2) {
             CHECK(scene.m_puzzleSolutionStep == ply);
             const Move hint = scene.m_puzzleSolution[ply];
@@ -19,6 +20,13 @@ void solveAndReloadPuzzles() {
             for (int frame = 0; frame < 36; ++frame) tick(scene, 33);
         }
         CHECK(scene.m_gameOverModal.isVisible());
+        const int rows = (scene.m_puzzleSolutionLen + 1 + int(blackFirst)) / 2;
+        CHECK(scene.m_moveList.itemCount() == rows);
+        const std::string firstLine = scene.m_moveList.getItem(0);
+        CHECK((firstLine.find("... ") != std::string::npos) == blackFirst);
+        scene.rebuildMoveList();
+        CHECK(scene.m_moveList.itemCount() == rows);
+        CHECK(firstLine == scene.m_moveList.getItem(0));
         PuzzleProgress restored{};
         CHECK(PuzzleStorage::loadProgress(restored) == PuzzleStorage::LoadStatus::Loaded);
         CHECK(PuzzleStorage::isPuzzleCompleted(restored, index));
@@ -194,6 +202,61 @@ void discardAndRetry() {
     drainScenes();
 }
 
+void unsavedResultDecision() {
+    db.clear();
+    ChessScene scene;
+    LobbyScene lobby;
+    scene.setup();
+    lobby.setup(&scene);
+    auto& stack = CardGFX::scenes();
+    CHECK(stack.push(&lobby));
+    lobby.m_localWhiteProfileIndex = 0;
+    for (bool retryDiscard : {true, false}) {
+        lobby.startLocalGame(255);
+        for (const auto& move : {Move{{5,1},{5,2}}, Move{{4,6},{4,4}},
+                                 Move{{6,1},{6,3}}}) {
+            play(scene, move);
+            tick(scene, 300);
+        }
+        CHECK(ChessStorage::hasSave());
+        const auto beforeMate = db;
+        failWrite = true;
+        play(scene, Move{{3,7},{7,3}});
+        CHECK(scene.m_gameOverModal.isVisible() && !scene.m_terminalJournaled);
+        key(scene, Key::ENTER); // Menu
+        CHECK(!std::strcmp(scene.m_actionModal.m_title, "Result Not Saved"));
+
+        // Recovery must wait for a decision, even across multiple retry ticks.
+        failWrite = false;
+        tick(scene, 1100);
+        CHECK(db == beforeMate);
+        failErase = true;
+        key(scene, Key::DOWN);
+        key(scene, Key::ENTER); // Discard
+        CHECK(!std::strcmp(scene.m_actionModal.m_title, "Save retained"));
+        failErase = false;
+        tick(scene, 1100);
+        CHECK(db == beforeMate && !scene.m_resultRecorded);
+        if (retryDiscard) {
+            key(scene, Key::DOWN);
+            key(scene, Key::ENTER); // Retry
+            CHECK(db.at("chess/profiles") == beforeMate.at("chess/profiles"));
+        } else {
+            key(scene, Key::ENTER); // Stay at the failed erase
+            CHECK(!std::strcmp(scene.m_actionModal.m_title, "Result Not Saved"));
+            key(scene, Key::ESCAPE); // Cancel discard and allow automatic retries
+            tick(scene, 1100);
+            CHECK(scene.m_resultRecorded);
+            key(scene, Key::ENTER);
+        }
+        CHECK(stack.active() == &lobby && !lobby.m_resumeAvailable);
+        CHECK(db.count("chess/result_journal") == 0);
+        CHECK(lobby.m_profiles.historyCount == (retryDiscard ? 0 : 1));
+        CHECK(lobby.m_profiles.profiles[0].games == (retryDiscard ? 0 : 1));
+    }
+    drainScenes();
+}
+
 void migrationAndHeading() {
     db.clear();
     ChessScene old;
@@ -244,7 +307,8 @@ void migrationAndHeading() {
     lobby.startPuzzle(0);
     Canvas screen, reference;
     CHECK(screen.create(SCREEN_W, SCREEN_H, false));
-    CHECK(reference.create(120, 10, false));
+    const auto& heading = scene.m_movesLabel.bounds();
+    CHECK(reference.create(heading.w, heading.h, false));
     InputManager input;
     input.init();
     stack.processFrame(33, input, screen, Themes::Dark);
@@ -257,7 +321,7 @@ void migrationAndHeading() {
     scene.m_movesLabel.onDraw(reference, Themes::Dark);
     for (int y = 0; y < reference.height(); ++y)
         for (int x = 0; x < reference.width(); ++x)
-            CHECK(screen.getPixel(120 + x, 12 + y) == reference.getPixel(x, y));
+            CHECK(screen.getPixel(heading.x + x, heading.y + y) == reference.getPixel(x, y));
     stack.pop();
     lobby.m_selectedDifficulty = AIDifficulty::Hard;
     lobby.startAIGame(PieceColor::Black);
@@ -283,6 +347,7 @@ void run() {
     puzzleProgress();
     queuedInputAndConflict();
     discardAndRetry();
+    unsavedResultDecision();
     migrationAndHeading();
     db.clear();
     std::puts("Storage regressions passed (puzzle retry, queued input, result recovery, failed saves and erases, migration, resume heading).");

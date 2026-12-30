@@ -2,11 +2,18 @@
 
 A chess game for the M5Stack Cardputer Advance featuring local pass-and-play, AI opponent, wireless multiplayer via ESP-NOW, Chess960, timed games, and puzzles. Built with the [CardGFX](lib/cardgfx/README.md) UI framework.
 
-![Cardputer ADV Chess](img/chess.jpeg)
+<p>
+  <img src="img/arcade-home.png" width="48%" alt="Home screen with a silver-haired Queen in a ruby crown and a highlighted Pass &amp; play option">
+  <img src="img/arcade-game.png" width="48%" alt="Timed game with separate clocks and side-by-side White and Black moves">
+</p>
 
-## Development Status
+These previews show the game at four times the display resolution. The [original device photo](img/chess.jpeg) shows an earlier interface.
 
-The current v0.21.0 source authenticates ESP-NOW sessions. Both devices show a 6-digit pair code, and every session packet carries a truncated HMAC. v0.20.0 peers are rejected, so both Cardputers must upgrade together. Timed local and AI games save the running clock at least every five seconds, two knights versus a lone king are a draw, and puzzle categories open the first unsolved puzzle of that type. Full premoves, complete-game replay archives, and a win celebration remain intentionally deferred as larger enhancements.
+## What's new in v0.22.0
+
+A pixel-art Queen welcomes you to the arcade lobby. The teal and ivory board has distinct capture markers, separate clocks, a two-column scorebook and keyboard hints that change as you play. [Release notes](docs/releases/v0.22.0.md) cover the redesign, wireless result fixes and save recovery.
+
+Both devices use a six-digit pair code and authenticated ESP-NOW packets. Upgrade both Cardputers together for protocol v7. Timed local and AI games save the running clock about every five seconds. A king with two knights against a lone king counts as a draw. Puzzle categories open the first unsolved puzzle of that type. Full premoves and complete-game replay archives remain deferred.
 
 ## Features
 
@@ -32,15 +39,15 @@ The current v0.21.0 source authenticates ESP-NOW sessions. Both devices show a 6
 
 ## Game Modes
 
-On launch, a lobby screen presents the available options. If a saved game exists, a **Resume** button appears at the top of the menu.
+Use **;** and **.** to move up and down, then **Enter** to choose the highlighted option. If a saved game exists, **Resume** appears first.
 
 | Mode | Description |
 |------|-------------|
 | **Resume** | Continue a previously saved game (only shown when a save exists). |
-| **Local** | Pass-and-play on a single device. The board auto-rotates after each move so the current player's pieces are always at the bottom. |
-| **vs AI** | Play against the computer. Choose variant, time control, difficulty (Easy/Medium/Hard), and your color (White/Black). |
-| **Host** | Broadcast a game over ESP-NOW and wait for an opponent to join. Choose variant and time control before hosting. Host plays White. |
-| **Join** | Scan for nearby hosts. The list shows each host's profile name, MAC suffix, variant, and time control. Select a host to connect. Joiner plays Black. |
+| **Pass & play** | Share one device. The board rotates after each move so the current player's pieces are at the bottom. |
+| **Play vs AI** | Play against the computer. Choose variant, time control, difficulty (Easy/Medium/Hard), and your color (White/Black). |
+| **Host game** | Broadcast a game over ESP-NOW and wait for an opponent to join. Choose variant and time control before hosting. Host plays White. |
+| **Join game** | Scan for nearby hosts. The list shows each host's profile name, MAC suffix, variant, and time control. Select a host to connect. Joiner plays Black. |
 | **Profiles** | Create, rename, activate, or delete up to four profiles; inspect statistics and recent completed-game summaries. |
 | **Puzzles** | Solve chess puzzles organized by category (mate-in-1, mate-in-2, tactics). Progress is saved across sessions. |
 
@@ -48,10 +55,10 @@ Starting a new Local or AI game asks before replacing an existing resumable game
 
 ### Lobby Flow
 
-When starting a Local, vs AI, or Host game, the lobby walks through a setup flow:
+To start a local game, play the computer or host a wireless game, make these choices in the lobby.
 
 1. **Variant** — Standard or Chess960
-2. **Time Control** — No Timer, 1+0, 3+2, 5+3, or 10+0
+2. **Time Control** — Untimed, 1+0, 3+2, 5+3, or 10+0
 3. **Mode-specific** — Local games choose White and Black participants; AI games continue to difficulty and color selection
 
 Each step has a **Back** button to return to the previous choice.
@@ -125,7 +132,7 @@ During play, each protocol-v7 packet carries a game and session ID and a truncat
 
 **Quit** requests a resignation. The device records the loss after confirmation. If both players resign at once, the player whose turn it was resigns first. Leaving before confirmation can leave the result unscored on your device.
 
-Both devices must run a protocol-v7 build with matching draw rules. Older versions, including v6, are rejected.
+Both devices must run a protocol-v7 build with matching draw rules. Use v0.22.0 on both devices for consistent handling of simultaneous resignations, draw responses and timeouts. Earlier protocols, including v6, are rejected.
 
 ## Controls
 
@@ -174,7 +181,7 @@ The top-left review value is labeled **Ply current/total**. The top-right value 
 
 | Key | Action |
 |-----|--------|
-| **,** **/** | Navigate menu buttons |
+| **;** **.** or **,** **/** | Navigate menu buttons |
 | **Enter** | Select |
 | **Esc** | Go back / cancel hosting/joining |
 
@@ -193,7 +200,7 @@ The side-button **Esc** shortcut returns directly to the lobby from a game-over 
 
 ## Installation
 
-Use the assets from a single GitHub release for the **M5Stack Cardputer Advance with 8 MB flash**. The examples below use version `0.21.0`. Match the filenames to the release you downloaded. A local build stages the same set in `release/cardputer-chess-0.21.0/`.
+Use the assets from a single GitHub release for the **M5Stack Cardputer Advance with 8 MB flash**. The examples below use version `0.22.0`. Match the filenames to the release you downloaded. A local build stages the same set in `release/cardputer-chess-0.22.0/`.
 
 ### M5Burner
 
@@ -203,13 +210,13 @@ The factory image is compatible with [M5Burner](https://docs.m5stack.com/en/down
 
 | File | Use |
 |------|-----|
-| `cardputer-chess-0.21.0-m5-burner.bin` | Complete factory image for M5Burner or manual flashing at `0x0000`. It contains the bootloader, partition table, OTA selector, and application. |
-| `cardputer-chess-0.21.0-app.bin` | Application-only update. Flash only at `0x10000`. It preserves NVS profiles, saved games, and other data when upgrading from a compatible partition layout. |
+| `cardputer-chess-0.22.0-m5-burner.bin` | Complete factory image for M5Burner or manual flashing at `0x0000`. It contains the bootloader, partition table, OTA selector, and application. |
+| `cardputer-chess-0.22.0-app.bin` | Application-only update. Flash only at `0x10000`. It preserves NVS profiles, saved games, and other data when upgrading from a compatible partition layout. |
 | `firmware.bin` | Compatibility alias of the application-only image. Flash only at `0x10000`. |
-| `cardputer-chess-0.21.0-cardputer-advance-flash-bundle.zip` | Advanced/manual recovery bundle containing the individual flash components, a flashing guide, and the versioned application image. |
+| `cardputer-chess-0.22.0-cardputer-advance-flash-bundle.zip` | Advanced/manual recovery bundle containing the individual flash components, a flashing guide, and the versioned application image. |
 | `release-manifest.json` | Machine-readable version, source commit, target, protocol, flash layout, component sizes, build-tool versions, and SHA-256 hashes. |
 | `SHA256SUMS` | Checksums for verifying every downloadable release artifact. |
-| `cardputer-chess-0.21.0-debug.zip` | ELF and map files for crash diagnosis only. |
+| `cardputer-chess-0.22.0-debug.zip` | ELF and map files for crash diagnosis only. |
 
 Verify a download before flashing:
 
@@ -224,7 +231,7 @@ The complete image and manual flash bundle use these Cardputer Advance offsets:
 | `0x0000` | `bootloader.bin` |
 | `0x8000` | `partitions.bin` |
 | `0xE000` | `boot_app0.bin` (initial OTA selector data) |
-| `0x10000` | `cardputer-chess-0.21.0-app.bin` |
+| `0x10000` | `cardputer-chess-0.22.0-app.bin` |
 
 For a clean manual factory installation, erase the device and write the
 complete image at `0x0000`:
@@ -232,7 +239,7 @@ complete image at `0x0000`:
 ```bash
 esptool.py --chip esp32s3 erase_flash
 esptool.py --chip esp32s3 write_flash --flash_mode dio --flash_size 8MB \
-  0x0000 cardputer-chess-0.21.0-m5-burner.bin
+  0x0000 cardputer-chess-0.22.0-m5-burner.bin
 ```
 
 To update only the application while retaining compatible saved data, skip the
@@ -240,7 +247,7 @@ erase and write the app image at `0x10000`:
 
 ```bash
 esptool.py --chip esp32s3 write_flash --flash_mode dio --flash_size 8MB \
-  0x10000 cardputer-chess-0.21.0-app.bin
+  0x10000 cardputer-chess-0.22.0-app.bin
 ```
 
 Do not exchange those offsets: a complete image only belongs at `0x0000`, and

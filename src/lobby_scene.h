@@ -4,6 +4,7 @@
 #include <cardgfx.h>
 #include "chess_types.h"
 #include "chess_ai.h"
+#include "lobby_art.h"
 #include "chess_net_protocol.h"
 #include "game_records.h"
 #include "profile_storage.h"
@@ -133,10 +134,11 @@ private:
     bool    m_connecting = false;  // True after selecting a host, waiting for GameStart
 
     // ── Widgets ──────────────────────────────────────────────────
+    LobbyBackdrop m_backdrop;
     StatusBar m_statusBar;
     Label     m_titleLabel;
     Label     m_statusLabel;
-    Modal     m_menuModal;
+    LobbyMenu m_menuModal;
     TextInput m_nameInput;
 
     // ── Methods ──────────────────────────────────────────────────

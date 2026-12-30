@@ -59,40 +59,34 @@ struct Theme {
 namespace Themes {
 
 /**
- * Dark theme — high contrast on dark background.
- * Well-suited for the Cardputer's small TFT.
+ * Pocket arcade palette for the Cardputer TFT. Gold signals focus,
+ * coral flags danger, and deep ink keeps small type legible on both.
  */
 inline const Theme Dark = {
-    // Background
-    .bgPrimary    = HAL::rgb565(20,  20,  30),   // Near-black blue
-    .bgSecondary  = HAL::rgb565(30,  30,  45),   // Dark panel
-    .bgTertiary   = HAL::rgb565(40,  40,  58),   // Input well
+    .bgPrimary    = HAL::rgb565(16, 40, 56),
+    .bgSecondary  = HAL::rgb565(24, 57, 74),
+    .bgTertiary   = HAL::rgb565(34, 80, 101),
 
-    // Foreground
-    .fgPrimary    = HAL::rgb565(230, 230, 240),  // Bright white
-    .fgSecondary  = HAL::rgb565(160, 160, 180),  // Muted
-    .fgDisabled   = HAL::rgb565(80,  80,  100),  // Dim
+    .fgPrimary    = HAL::rgb565(255, 244, 214),
+    .fgSecondary  = HAL::rgb565(178, 214, 207),
+    .fgDisabled   = HAL::rgb565(122, 164, 164),
 
-    // Accent
-    .accent       = HAL::rgb565(233, 69,  96),   // Red-pink
-    .accentActive = HAL::rgb565(255, 100, 120),  // Brighter on press
-    .accentMuted  = HAL::rgb565(80,  30,  40),   // Subtle tint
+    .accent       = HAL::rgb565(255, 195, 75),
+    .accentActive = HAL::rgb565(255, 146, 81),
+    .accentMuted  = HAL::rgb565(41, 85, 90),
 
-    // Status
-    .success      = HAL::rgb565(46,  204, 113),
-    .warning      = HAL::rgb565(241, 196, 15),
-    .error        = HAL::rgb565(231, 76,  60),
+    .success      = HAL::rgb565(101, 230, 182),
+    .warning      = HAL::rgb565(255, 160, 75),
+    .error        = HAL::rgb565(255, 112, 99),
 
-    // Borders
-    .border       = HAL::rgb565(60,  60,  80),
-    .borderFocus  = HAL::rgb565(233, 69,  96),
-    .divider      = HAL::rgb565(45,  45,  65),
+    .border       = HAL::rgb565(72, 129, 137),
+    .borderFocus  = HAL::rgb565(255, 195, 75),
+    .divider      = HAL::rgb565(46, 91, 104),
 
-    // Grid
-    .gridCellA    = HAL::rgb565(180, 140, 100),  // Light wood
-    .gridCellB    = HAL::rgb565(100, 70,  50),   // Dark wood
-    .gridCursor   = HAL::rgb565(255, 255, 80),   // Bright yellow
-    .gridHighlight= HAL::rgb565(80,  180, 80),   // Green for valid moves
+    .gridCellA    = HAL::rgb565(248, 223, 173),
+    .gridCellB    = HAL::rgb565(65, 150, 135),
+    .gridCursor   = HAL::rgb565(255, 195, 75),
+    .gridHighlight= HAL::rgb565(21, 108, 98),
 
     // Typography
     .fontScaleSm  = 1,

@@ -329,6 +329,7 @@ void LobbyScene::showStorageUnavailable() {
     m_statusLabel.setText("");
 
     m_menuModal.clearButtons();
+    m_menuModal.setStyle(Modal::Style::Warning);
     m_menuModal.setTitle("Storage Unavailable");
     m_menuModal.setMessage(m_storageIssue);
     // Lobby is the root scene. Escape must not pop the only scene and leave an
@@ -347,6 +348,7 @@ void LobbyScene::showStorageUnavailable() {
 
 void LobbyScene::confirmKeepHistory() {
     m_menuModal.clearButtons();
+    m_menuModal.setStyle(Modal::Style::Warning);
     m_menuModal.setTitle("Keep recorded result?");
     m_menuModal.setMessage("Discard conflicting result and its saved game? History stays.");
     auto cancel = [this]() { showStorageUnavailable(); };
@@ -382,6 +384,8 @@ void LobbyScene::syncActiveProfileName() {
 
 void LobbyScene::setup(ChessScene* chessScene) {
     m_chessScene = chessScene;
+    m_backdrop.setBounds({0, 0, SCREEN_W, SCREEN_H});
+    addWidget(&m_backdrop);
 
     // ── Status Bar ───────────────────────────────────────────────
     m_statusBar.setBounds({0, 0, SCREEN_W, 12});
@@ -393,13 +397,14 @@ void LobbyScene::setup(ChessScene* chessScene) {
 
     // ── Title Label ──────────────────────────────────────────────
     m_titleLabel.setText("Wireless Chess");
-    m_titleLabel.setBounds({0, 30, SCREEN_W, 14});
+    m_titleLabel.setBounds({0, 35, SCREEN_W, 18});
+    m_titleLabel.setScale(2);
     m_titleLabel.setAlign(Label::Align::Center);
     addWidget(&m_titleLabel);
 
     // ── Status Label ─────────────────────────────────────────────
     m_statusLabel.setText("");
-    m_statusLabel.setBounds({0, 55, SCREEN_W, 14});
+    m_statusLabel.setBounds({0, 91, SCREEN_W, 22});
     m_statusLabel.setAlign(Label::Align::Center);
     addWidget(&m_statusLabel);
 
@@ -444,6 +449,8 @@ void LobbyScene::showMenu() {
         return;
     }
     m_state = LobbyState::Menu;
+    m_backdrop.setEditing(false);
+    m_statusLabel.setBounds({0, 91, SCREEN_W, 22});
     m_statusLabel.setText("");
     m_statusBar.setLeft("Chess");
     const PlayerProfile* active = GameRecords::activeProfile(m_profiles);
@@ -455,16 +462,12 @@ void LobbyScene::showMenu() {
 
     m_menuModal.clearButtons();
     m_menuModal.setEscapeCallback([](){});  // No back at top level
-    char titleBuf[32];
-    snprintf(titleBuf, sizeof(titleBuf), "Chess v%s", FIRMWARE_VERSION);
-    m_menuModal.setTitle(titleBuf);
-    char menuMessage[32];
-    snprintf(menuMessage, sizeof(menuMessage), "Active: %s",
-             active ? active->name : "Player");
-    m_menuModal.setMessage(menuMessage);
+    m_menuModal.setStyle(Modal::Style::Home);
+    m_menuModal.setTitle(active ? active->name : "Player");
+    m_menuModal.setMessage("");
 
     if (m_resumeAvailable) {
-        m_menuModal.addButton("Resume", [this]() {
+        m_menuModal.addMode(LobbyMenu::Mode::Resume, [this]() {
             m_menuModal.hide();
             if (!requirePersistentState()) return;
             if (m_chessScene->loadSavedGame()) {
@@ -477,30 +480,30 @@ void LobbyScene::showMenu() {
         });
     }
 
-    m_menuModal.addButton("Local", [this]() {
+    m_menuModal.addMode(LobbyMenu::Mode::Local, [this]() {
         m_menuModal.hide();
         m_pendingMode = PendingMode::Local;
         showVariantMenu();
     });
-    m_menuModal.addButton("vs AI", [this]() {
+    m_menuModal.addMode(LobbyMenu::Mode::Computer, [this]() {
         m_menuModal.hide();
         m_pendingMode = PendingMode::AI;
         showVariantMenu();
     });
-    m_menuModal.addButton("Host", [this]() {
+    m_menuModal.addMode(LobbyMenu::Mode::Host, [this]() {
         m_menuModal.hide();
         m_pendingMode = PendingMode::Host;
         showVariantMenu();
     });
-    m_menuModal.addButton("Join", [this]() {
+    m_menuModal.addMode(LobbyMenu::Mode::Join, [this]() {
         m_menuModal.hide();
         startJoining();
     });
-    m_menuModal.addButton("Profiles", [this]() {
+    m_menuModal.addMode(LobbyMenu::Mode::Profiles, [this]() {
         m_menuModal.hide();
         showProfilesMenu();
     });
-    m_menuModal.addButton("Puzzles", [this]() {
+    m_menuModal.addMode(LobbyMenu::Mode::Puzzles, [this]() {
         m_menuModal.hide();
         showPuzzleMenu();
     });
@@ -518,7 +521,7 @@ void LobbyScene::showVariantMenu() {
 
     m_menuModal.clearButtons();
     m_menuModal.setTitle("Variant");
-    m_menuModal.setMessage("Choose variant:");
+    m_menuModal.setMessage("Classic or shuffled back rank?");
     m_menuModal.setEscapeCallback([this]() {
         m_menuModal.hide();
         showMenu();
@@ -556,34 +559,35 @@ void LobbyScene::showTimeControlMenu() {
     m_statusBar.setRight("Esc=Back");
 
     m_menuModal.clearButtons();
+    m_menuModal.setStyle(Modal::Style::Clock);
     m_menuModal.setTitle("Time Control");
-    m_menuModal.setMessage("Choose clock:");
+    m_menuModal.setMessage("Minutes + seconds per move");
     m_menuModal.setEscapeCallback([this]() {
         m_menuModal.hide();
         showVariantMenu();
     });
 
-    m_menuModal.addButton("No Timer", [this]() {
+    m_menuModal.addButton("Untimed", [this]() {
         m_selectedTimeControl = TimeControl::None;
         m_menuModal.hide();
         onTimeSelected();
     });
-    m_menuModal.addButton("1+0", [this]() {
+    m_menuModal.addButton("Bullet   1+0", [this]() {
         m_selectedTimeControl = TimeControl::Bullet1;
         m_menuModal.hide();
         onTimeSelected();
     });
-    m_menuModal.addButton("3+2", [this]() {
+    m_menuModal.addButton("Blitz    3+2", [this]() {
         m_selectedTimeControl = TimeControl::Blitz3;
         m_menuModal.hide();
         onTimeSelected();
     });
-    m_menuModal.addButton("5+3", [this]() {
+    m_menuModal.addButton("Blitz    5+3", [this]() {
         m_selectedTimeControl = TimeControl::Blitz5;
         m_menuModal.hide();
         onTimeSelected();
     });
-    m_menuModal.addButton("10+0", [this]() {
+    m_menuModal.addButton("Rapid   10+0", [this]() {
         m_selectedTimeControl = TimeControl::Rapid10;
         m_menuModal.hide();
         onTimeSelected();
@@ -625,12 +629,15 @@ void LobbyScene::ensureLocalPlayerName() {
 void LobbyScene::showTransportError(const char* action) {
     auto& transport = EspNowTransport::instance();
     char message[64];
-    snprintf(message, sizeof(message), "%s failed (%s:%ld)",
-             action,
-             transport.lastErrorName(),
-             static_cast<long>(transport.lastEspError()));
+    const long error = static_cast<long>(transport.lastEspError());
+    // Only the dialog can wrap the full diagnostic onto a second line.
+    if (m_menuModal.isVisible()) {
+        snprintf(message, sizeof(message), "%s failed (%s:%ld)",
+                 action, transport.lastErrorName(), error);
+        m_menuModal.setMessage(message);
+    }
+    snprintf(message, sizeof(message), "%s failed (%ld)", action, error);
     m_statusLabel.setText(message);
-    if (m_menuModal.isVisible()) m_menuModal.setMessage(message);
 }
 
 uint32_t LobbyScene::createGameId() const {
@@ -709,8 +716,9 @@ void LobbyScene::showLocalWhiteMenu() {
     m_titleLabel.setVisible(false);
 
     m_menuModal.clearButtons();
+    m_menuModal.setStyle(Modal::Style::Profile);
     m_menuModal.setTitle("White Player");
-    m_menuModal.setMessage("Choose White:");
+    m_menuModal.setMessage("Who makes the first move?");
     m_menuModal.setEscapeCallback([this]() {
         m_menuModal.hide();
         showTimeControlMenu();
@@ -752,9 +760,13 @@ void LobbyScene::showLocalBlackMenu() {
     m_statusBar.setRight("Esc=Back");
 
     m_menuModal.clearButtons();
+    m_menuModal.setStyle(Modal::Style::Profile);
     m_menuModal.setTitle("Black Player");
-    m_menuModal.setMessage(m_localWhiteProfileIndex == GUEST_PROFILE_INDEX
-        ? "Choose a profile:" : "Choose Black:");
+    char vs[36];
+    snprintf(vs, sizeof(vs), "Who plays against %s?",
+             m_localWhiteProfileIndex < m_profiles.profileCount
+                 ? m_profiles.profiles[m_localWhiteProfileIndex].name : "Guest");
+    m_menuModal.setMessage(vs);
     m_menuModal.setEscapeCallback([this]() {
         m_menuModal.hide();
         showLocalWhiteMenu();
@@ -799,6 +811,7 @@ void LobbyScene::startLocalGame(uint8_t blackProfileIndex) {
             showLocalBlackMenu();
         };
         m_menuModal.clearButtons();
+        m_menuModal.setStyle(Modal::Style::Warning);
         m_menuModal.setTitle("Replace Saved Game?");
         m_menuModal.setMessage("Resume will be removed only if you replace it.");
         m_menuModal.setEscapeCallback(keepSave);
@@ -833,8 +846,9 @@ void LobbyScene::showAIDifficultyMenu() {
     m_titleLabel.setVisible(false);
 
     m_menuModal.clearButtons();
+    m_menuModal.setStyle(Modal::Style::Computer);
     m_menuModal.setTitle("Difficulty");
-    m_menuModal.setMessage("Choose level:");
+    m_menuModal.setMessage("How tough should the computer be?");
     m_menuModal.setEscapeCallback([this]() {
         m_menuModal.hide();
         showTimeControlMenu();
@@ -871,8 +885,9 @@ void LobbyScene::showAIColorMenu() {
     m_statusBar.setRight("Esc=Back");
 
     m_menuModal.clearButtons();
+    m_menuModal.setStyle(Modal::Style::Computer);
     m_menuModal.setTitle("Play as");
-    m_menuModal.setMessage("Choose your color:");
+    m_menuModal.setMessage("White makes the first move.");
     m_menuModal.setEscapeCallback([this]() {
         m_menuModal.hide();
         showAIDifficultyMenu();
@@ -903,6 +918,7 @@ void LobbyScene::startAIGame(PieceColor aiColor) {
             showAIColorMenu();
         };
         m_menuModal.clearButtons();
+        m_menuModal.setStyle(Modal::Style::Warning);
         m_menuModal.setTitle("Replace Saved Game?");
         m_menuModal.setMessage("Resume will be removed only if you replace it.");
         m_menuModal.setEscapeCallback(keepSave);
@@ -945,6 +961,7 @@ void LobbyScene::showProfilesMenu() {
              active ? active->name : "Player");
 
     m_menuModal.clearButtons();
+    m_menuModal.setStyle(Modal::Style::Profile);
     m_menuModal.setTitle("Profiles");
     m_menuModal.setMessage(message);
     m_menuModal.setEscapeCallback([this]() {
@@ -995,14 +1012,15 @@ void LobbyScene::showProfileActions(uint8_t profileIndex) {
     m_state = LobbyState::ProfileActions;
     const PlayerProfile& profile = m_profiles.profiles[profileIndex];
 
-    char message[64];
-    snprintf(message, sizeof(message), "Games %lu  W%lu L%lu D%lu",
+    char message[80];
+    snprintf(message, sizeof(message), "Games played %lu\nWins %lu   Losses %lu   Draws %lu",
              static_cast<unsigned long>(profile.games),
              static_cast<unsigned long>(profile.wins),
              static_cast<unsigned long>(profile.losses),
              static_cast<unsigned long>(profile.draws));
 
     m_menuModal.clearButtons();
+    m_menuModal.setStyle(Modal::Style::Profile);
     m_menuModal.setTitle(profile.name);
     m_menuModal.setMessage(message);
     m_menuModal.setEscapeCallback([this]() {
@@ -1064,6 +1082,7 @@ void LobbyScene::showDeleteProfileConfirm() {
              m_profiles.profiles[m_selectedProfileIndex].name);
 
     m_menuModal.clearButtons();
+    m_menuModal.setStyle(Modal::Style::Warning);
     m_menuModal.setTitle("Delete Profile");
     m_menuModal.setMessage(message);
     m_menuModal.setEscapeCallback([this]() {
@@ -1115,14 +1134,16 @@ void LobbyScene::beginProfileNameEdit(NameEditMode mode) {
 
     m_nameEditMode = mode;
     m_state = LobbyState::ProfileNameEdit;
+    m_backdrop.setEditing(true);
+    m_statusLabel.setBounds({0, 53, SCREEN_W, 14});
     m_menuModal.hide();
     m_statusBar.setLeft("Profiles");
     m_statusBar.setCenter("");
-    m_statusBar.setRight("Esc=Cancel");
+    m_statusBar.setRight("Esc Cancel");
     m_titleLabel.setText(mode == NameEditMode::NewProfile
         ? "New Profile" : "Rename Profile");
     m_titleLabel.setVisible(true);
-    m_statusLabel.setText("Enter name (12 chars)");
+    m_statusLabel.setText("Up to 12 characters");
 
     if (mode == NameEditMode::RenameProfile) {
         m_nameInput.setText(
@@ -1199,9 +1220,10 @@ void LobbyScene::showHistoryMenu() {
              static_cast<unsigned>(m_historyPage + 1),
              static_cast<unsigned>(pageCount));
     m_menuModal.clearButtons();
+    m_menuModal.setStyle(Modal::Style::History);
     m_menuModal.setTitle(title);
     m_menuModal.setMessage(m_profiles.historyCount == 0
-        ? "No completed games." : "Newest first:");
+        ? "Finish a game to see it here." : "Most recent first");
     m_menuModal.setEscapeCallback([this]() {
         m_menuModal.hide();
         showProfilesMenu();
@@ -1256,15 +1278,17 @@ void LobbyScene::showHistoryDetail(uint8_t historyIndex) {
              static_cast<unsigned>(historyIndex + 1));
     char message[80];
     snprintf(message, sizeof(message),
-             "%s vs %s\n%s, %s\n%s %s %s, %u ply",
+             "%s vs %s\n%s  %s\n%s %s %s, %u ply",
              summary.whiteName, summary.blackName,
              GameRecords::outcomeShortName(summary.outcome),
              GameRecords::terminationShortName(summary.termination),
              gameModeName(summary.mode), variantShortName(summary.variant),
-             timeControlShortName(summary.timeControl),
+             summary.timeControl == TimeControl::None
+                 ? "Untimed" : timeControlShortName(summary.timeControl),
              static_cast<unsigned>(summary.plyCount));
 
     m_menuModal.clearButtons();
+    m_menuModal.setStyle(Modal::Style::History);
     m_menuModal.setTitle(title);
     m_menuModal.setMessage(message);
     m_menuModal.setEscapeCallback([this]() {
@@ -1309,7 +1333,7 @@ void LobbyScene::startHosting() {
     snprintf(hostLabel, sizeof(hostLabel), "Hosting [%s]", macStr);
     m_statusBar.setLeft(hostLabel);
     m_statusBar.setCenter("");
-    m_statusBar.setRight("ESC=Back");
+    m_statusBar.setRight("Esc Back");
     m_statusLabel.setText("Waiting for opponent...");
 }
 
@@ -1339,7 +1363,7 @@ void LobbyScene::startJoining() {
     m_stateStartTime = millis();
     m_statusBar.setLeft("Join");
     m_statusBar.setCenter("");
-    m_statusBar.setRight("ESC=Back");
+    m_statusBar.setRight("Esc Back");
     m_statusLabel.setText("Searching for host...");
 }
 
@@ -1392,6 +1416,7 @@ void LobbyScene::sendPendingAccept() {
 
 void LobbyScene::rebuildHostList() {
     m_menuModal.clearButtons();
+    m_menuModal.setStyle(Modal::Style::Network);
     m_menuModal.setTitle("Join Game");
     m_menuModal.setEscapeCallback([this]() {
         m_menuModal.hide();
@@ -1448,6 +1473,7 @@ void LobbyScene::showPairCodeModal(const char sas[7]) {
     char message[24];
     snprintf(message, sizeof(message), "Pair code %s", sas);
     m_menuModal.clearButtons();
+    m_menuModal.setStyle(Modal::Style::PairCode);
     m_menuModal.setTitle("Confirm pair");
     m_menuModal.setMessage(message);
     m_menuModal.setEscapeCallback([this]() { cancelPairing(); });
@@ -1876,6 +1902,7 @@ void LobbyScene::showPuzzleMenu() {
     m_titleLabel.setVisible(false);
 
     m_menuModal.clearButtons();
+    m_menuModal.setStyle(Modal::Style::Puzzle);
     m_menuModal.setTitle("Puzzles");
     auto back = [this]() {
         m_menuModal.hide();
@@ -1905,6 +1932,7 @@ void LobbyScene::showPuzzleMenu() {
     uint16_t done = PuzzleStorage::completedCount(progress, total);
     snprintf(msgBuf, sizeof(msgBuf), "Solved: %d/%d", done, total);
     m_menuModal.setMessage(msgBuf);
+    m_menuModal.setProgress(done, total);
 
     // Next unsolved
     uint16_t next = 0;
@@ -1926,17 +1954,17 @@ void LobbyScene::showPuzzleMenu() {
 
     if (m1Count > 0) {
         char m1Buf[16];
-        snprintf(m1Buf, sizeof(m1Buf), "Mate1 (%d)", m1Count);
+        snprintf(m1Buf, sizeof(m1Buf), "Mate in 1 (%d)", m1Count);
         addPuzzle(m1Buf, firstUnsolvedPuzzleIndex(PuzzleType::MateIn1, progress));
     }
     if (m2Count > 0) {
         char m2Buf[16];
-        snprintf(m2Buf, sizeof(m2Buf), "Mate2 (%d)", m2Count);
+        snprintf(m2Buf, sizeof(m2Buf), "Mate in 2 (%d)", m2Count);
         addPuzzle(m2Buf, firstUnsolvedPuzzleIndex(PuzzleType::MateIn2, progress));
     }
     if (tCount > 0) {
         char tBuf[16];
-        snprintf(tBuf, sizeof(tBuf), "Tactic (%d)", tCount);
+        snprintf(tBuf, sizeof(tBuf), "Tactics (%d)", tCount);
         addPuzzle(tBuf, firstUnsolvedPuzzleIndex(PuzzleType::Tactic, progress));
     }
     m_menuModal.addButton("Back", back);

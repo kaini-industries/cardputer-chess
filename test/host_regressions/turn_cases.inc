@@ -23,6 +23,48 @@ void overlappingWidgets() {
     CHECK(screen.getPixel(8, 8) == 0x3333);
 }
 
+void denseMenuPixels() {
+    const auto& t = Themes::Dark;
+    Canvas screen, line;
+    CHECK(screen.create(SCREEN_W, SCREEN_H, false));
+    CHECK(line.create(SCREEN_W, FONT_CHAR_H, false));
+    auto checkLine = [&](int x, int y, const char* text, uint16_t ink, uint16_t paper) {
+        line.fill(paper);
+        line.drawText(0, 0, text, ink);
+        const int width = line.textWidth(text);
+        CHECK(x + width <= SCREEN_W && y + FONT_CHAR_H <= SCREEN_H);
+        for (int dy = 0; dy < FONT_CHAR_H; ++dy)
+            for (int dx = 0; dx < width; ++dx)
+                CHECK(screen.getPixel(x + dx, y + dy) == line.getPixel(dx, dy));
+    };
+    Modal menu;
+    menu.setBounds({0, 0, SCREEN_W, SCREEN_H});
+    const char label[] = "01234567890123456789012";
+    const char message[] = "0123456789012345678901234567890123456"
+                           "7890123456789012345678901234567890123"
+                           "45678";
+    menu.setTitle(label);
+    menu.setMessage(message);
+    for (int i = 0; i < Modal::MAX_BUTTONS; ++i) CHECK(menu.addButton(label, nullptr));
+    menu.show();
+    InputEvent down;
+    down.type = EventType::KeyDown;
+    down.key = Key::DOWN;
+    for (int focus = 0; focus < Modal::MAX_BUTTONS; ++focus) {
+        menu.onDraw(screen, t);
+        checkLine(24, 4, label, t.fgPrimary, t.bgPrimary);
+        for (int i = 0; i < 3; ++i) {
+            char wrapped[38]{};
+            std::strncpy(wrapped, message + i * 37, 37);
+            checkLine(9, 17 + i * 11, wrapped, t.fgSecondary, t.bgPrimary);
+        }
+        for (int row = 0; row < Modal::MAX_BUTTONS; ++row)
+            checkLine(31, 52 + row * 10, label, row == focus ? t.bgPrimary : t.fgPrimary,
+                      row == focus ? t.accent : t.bgSecondary);
+        menu.onInput(down);
+    }
+}
+
 void hostCodePixels() {
     ChessScene chess;
     LobbyScene lobby;
@@ -43,14 +85,23 @@ void hostCodePixels() {
     CHECK(std::strlen(lobby.m_menuModal.m_message) == 16);
     Canvas screen, reference;
     CHECK(screen.create(SCREEN_W, SCREEN_H, false));
-    CHECK(reference.create(96, 7, false));
-    reference.fill(Themes::Dark.bgSecondary);
-    reference.drawText(0, 0, lobby.m_menuModal.m_message, Themes::Dark.fgPrimary, 1);
-    auto checkPixels = [&]() {
+    // Check both the label and all six characters against the code initially
+    // shown. A retry, a reported send failure or a focus change must not
+    // replace it, cover a digit or lose the selected action.
+    CHECK(reference.create(140, 40, false));
+    reference.fill(Themes::Dark.bgPrimary);
+    reference.drawText(43, 0, "Pair code", Themes::Dark.fgSecondary);
+    reference.drawText(0, 12, lobby.m_menuModal.m_message + 10, Themes::Dark.success, 4);
+    auto checkPixels = [&](uint8_t selected = 0) {
         lobby.drawWidgets(screen, Themes::Dark);
         for (int y = 0; y < reference.height(); ++y)
             for (int x = 0; x < reference.width(); ++x)
-                CHECK(screen.getPixel(12 + x, 56 + y) == reference.getPixel(x, y));
+                CHECK(screen.getPixel(50 + x, 31 + y) == reference.getPixel(x, y));
+        CHECK(lobby.m_menuModal.isFocused());
+        CHECK(lobby.m_menuModal.selectedButton() == selected);
+        for (int row = 0; row < 2; ++row)
+            CHECK(screen.getPixel(26, 90 + row * 26) ==
+                  (row == selected ? Themes::Dark.accent : Themes::Dark.bgSecondary));
     };
     checkPixels();
     const auto before = auditSent.size();
@@ -68,7 +119,7 @@ void hostCodePixels() {
     down.type = EventType::KeyDown;
     down.key = Key::DOWN;
     lobby.routeInput(down);
-    checkPixels();
+    checkPixels(1);
     pressModalButton(lobby.m_menuModal, "Cancel");
     CHECK(!lobby.m_pairCodeVisible);
     auditSent.clear();
@@ -175,6 +226,92 @@ void timedInput() {
     }
 }
 
+void captureCursor() {
+    ChessScene game;
+    startTimed(game, TimeControl::None, false);
+    for (const char* m : {"e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "a7a6"}) {
+        play(game, {{uint8_t(m[0] - 'a'), uint8_t(m[1] - '1')},
+                    {uint8_t(m[2] - 'a'), uint8_t(m[3] - '1')}});
+        tick(game, 300);
+    }
+    game.m_boardGrid.setCursor(1, 3); // Bb5 can take a6 or c6.
+    key(game, Key::ENTER);
+    Canvas screen;
+    CHECK(screen.create(SCREEN_W, SCREEN_H, false));
+    const auto& t = Themes::Dark;
+    for (bool sprites : {true, false}) {
+        if (!sprites) key(game, 'b');
+        for (int file : {0, 2}) {
+            key(game, file ? Key::RIGHT : Key::LEFT);
+            game.drawWidgets(screen, t);
+            const int x = file * 15, other = (2 - file) * 15, y = 45;
+            CHECK(screen.getPixel(x, y) == t.error && screen.getPixel(other, y) == t.error);
+            for (int i = 5; i <= 9; ++i) {
+                CHECK(screen.getPixel(x, y + i) == t.bgPrimary);
+                CHECK(screen.getPixel(x + 14, y + i) == t.bgPrimary);
+                CHECK(screen.getPixel(other, y + i) == t.success);
+            }
+        }
+    }
+    drainScenes();
+}
+
+void puzzleHintDisplay() {
+    ChessScene puzzle;
+    puzzle.setup();
+    puzzle.setPuzzleMode(12);
+    CHECK(scenes().push(&puzzle));
+    key(puzzle, Key::ENTER); // Select the king instead of the rook.
+    CHECK(puzzle.m_uiState == ChessScene::UIState::ShowMoves);
+    key(puzzle, 'h');
+    CHECK(!puzzle.m_selectedSquare.valid() && !puzzle.m_legalMoves.count);
+    key(puzzle, 'h');
+    Canvas screen;
+    CHECK(screen.create(SCREEN_W, SCREEN_H, false));
+    const auto& t = Themes::Dark;
+    auto checkHint = [&]() {
+        puzzle.drawWidgets(screen, t);
+        CHECK(puzzle.m_puzzleHintLevel == 2);
+        CHECK(screen.getPixel(45, 120) == t.success); // d1
+        CHECK(screen.getPixel(45, 15) == t.error);    // d8
+    };
+    checkHint();
+    puzzle.m_boardGrid.setCursor(3, 7);
+    key(puzzle, Key::ENTER);
+    key(puzzle, Key::ESCAPE);
+    key(puzzle, Key::RIGHT);
+    checkHint();
+    play(puzzle, puzzle.m_puzzleSolution[0]);
+    tick(puzzle, 251);
+    CHECK(puzzle.m_puzzleAutoPlayPending);
+    key(puzzle, 'h');
+    CHECK(!puzzle.m_puzzleHintLevel);
+    drainScenes();
+}
+
+void emptyReview() {
+    ChessScene game;
+    startTimed(game, TimeControl::Bullet1, false);
+    tick(game, 60100);
+    CHECK(game.m_termination == TerminationReason::Timeout);
+    pressModalButton(game.m_gameOverModal, "Review");
+    CHECK(game.m_uiState == ChessScene::UIState::Reviewing && !game.m_historyCount);
+    Canvas screen, expected;
+    CHECK(screen.create(SCREEN_W, SCREEN_H, false));
+    CHECK(expected.create(120, 40, false));
+    const auto& t = Themes::Dark;
+    game.drawWidgets(screen, t);
+    expected.fill(t.bgPrimary);
+    expected.drawText(60 - expected.textWidth("No moves played") / 2, 0,
+                      "No moves played", t.fgPrimary);
+    for (int y = 0; y < 40; ++y)
+        for (int x = 0; x < 120; ++x)
+            CHECK(screen.getPixel(120 + x, 79 + y) == expected.getPixel(x, y));
+    key(game, Key::ESCAPE);
+    CHECK(game.m_gameOverModal.isVisible());
+    drainScenes();
+}
+
 void castlingDisplay() {
     ChessScene scene;
     scene.setup();
@@ -189,7 +326,10 @@ void castlingDisplay() {
     Canvas cell;
     CHECK(cell.create(15, 15, false));
     ChessScene::renderCell(cell, 6, 7, 0, 0, 15, 15, state, Themes::Dark, &scene);
-    CHECK(cell.getPixel(0, 0) != Themes::Dark.error);
+    for (int y : {0, 14}) for (int x : {0, 14}) {
+        CHECK(cell.getPixel(x, y) == Themes::Dark.success); // Castling onto a rook.
+        CHECK(cell.getPixel(x, y) != Themes::Dark.error);
+    }
     scene.m_boardGrid.setCursor(6, 7);
     key(scene, Key::ENTER);
     CHECK(scene.m_historyCount == 1 && scene.m_history[0].move.isCastle);
@@ -200,10 +340,14 @@ void run() {
     drainScenes();
     NvsBlobStore::db.clear();
     overlappingWidgets();
+    denseMenuPixels();
     hostCodePixels();
     dialogDuringAITurn();
     aiClockReserve();
     timedInput();
+    captureCursor();
+    puzzleHintDisplay();
+    emptyReview();
     castlingDisplay();
     NvsBlobStore::db.clear();
     std::puts("Pairing pixels, timed dialogs, AI budget, input and castling display passed.");

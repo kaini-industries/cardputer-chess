@@ -674,7 +674,176 @@ void pairCodeGatesStart() {
 #include "turn_cases.inc"
 #include "storage_cases.inc"
 
+// Enter polled for e5 (or for Close in Help) must never accept an offer
+// which arrives later in the same frame, even when Help reuses the modal.
+void drawOfferBeforeFirstPaint() {
+    using namespace wireless;
+    for (bool helpOpen : {false, true}) {
+        drainScenes();
+        NvsBlobStore::db.clear();
+        Device white(PieceColor::White), black(PieceColor::Black);
+        auto& game = black.scene;
+        CHECK(scenes().push(&game));
+        auditSent.clear();
+        playE4(white.scene);
+        white.receive(black.receive(takePackets()));
+        auditNow += 300;
+        white.receive();
+        black.receive({}, 300);
+        game.m_boardGrid.setCursor(game.toGridCol(4), game.toGridRow(6));
+        key(game, Key::ENTER);
+        game.m_boardGrid.setCursor(game.toGridCol(4), game.toGridRow(4));
+        CHECK(game.m_uiState == ChessScene::UIState::ShowMoves);
+        if (helpOpen) key(game, 'h');
+        CHECK(game.m_actionModal.isVisible() == helpOpen);
+
+        Canvas screen;
+        CHECK(screen.create(SCREEN_W, SCREEN_H, false));
+        game.drawWidgets(screen, Themes::Dark);
+        InputManager input;
+        input.init();
+        input.pushEvent({EventType::KeyDown, Key::ENTER});
+        key(white.scene, 'd');
+        key(white.scene, Key::ENTER);
+        CHECK(white.scene.m_localDrawOfferEventId != 0);
+        auditIncoming = takePackets();
+        scenes().processFrame(33, input, screen, Themes::Dark);
+        CHECK(!input.hasEvents() && !game.m_finishDrawOnAck);
+        CHECK(game.m_actionModal.isVisible() && game.m_actionModal.isFocused());
+        CHECK(!std::strcmp(game.m_actionModal.title(), "Draw Offer"));
+        CHECK(game.m_historyCount == 1 && game.m_resultOutcome == GameOutcome::None);
+
+        // A fresh press on the visible offer still works.
+        input.pushEvent({EventType::KeyDown, Key::ENTER});
+        scenes().processFrame(33, input, screen, Themes::Dark);
+        CHECK(game.m_finishDrawOnAck);
+        black.receive(white.receive(takePackets()));
+        CHECK(game.m_resultOutcome == GameOutcome::Draw);
+        CHECK(white.scene.m_resultOutcome == GameOutcome::Draw);
+        drainScenes();
+        auditSent.clear();
+    }
+}
+
+void steadyOnlineClocks() {
+    wireless::Device black(PieceColor::Black, TimeControl::Rapid10);
+    auto& game = black.scene;
+    Canvas before, after;
+    CHECK(before.create(SCREEN_W, 15, false));
+    CHECK(after.create(SCREEN_W, 15, false));
+    game.drawStatus(before, Themes::Dark);
+    key(game, 'g'); // Only the side to move can give time.
+    game.drawStatus(after, Themes::Dark);
+    for (int y = 0; y < 15; ++y)
+        for (int x = 0; x < SCREEN_W; ++x)
+            CHECK(before.getPixel(x, y) == after.getPixel(x, y));
+    tick(game, 1000);
+    CHECK(game.m_networkNotice && !std::strcmp(game.m_networkNotice, "Give on your turn"));
+    game.m_hintBar.clearDirty();
+    tick(game, 601);
+    CHECK(!game.m_networkNotice && game.m_hintBar.isDirty());
+    auditSent.clear();
+}
+
+void pairingBeforeFirstPaint() {
+    drainScenes();
+    NvsBlobStore::db.clear();
+    ChessScene game;
+    LobbyScene lobby;
+    game.setup();
+    lobby.setup(&game);
+    CHECK(scenes().push(&lobby));
+    lobby.m_menuModal.hide();
+    lobby.startHosting();
+    Canvas screen;
+    CHECK(screen.create(SCREEN_W, SCREEN_H, false));
+    lobby.drawWidgets(screen, Themes::Dark);
+
+    AcceptGameMsg accept;
+    accept.header.gameId = lobby.m_gameId;
+    std::memcpy(accept.publicKey, kBobPublic, sizeof(accept.publicKey));
+    injectPacket(&accept, sizeof(accept));
+    InputManager input;
+    input.init();
+    input.pushEvent({EventType::KeyDown, Key::ENTER});
+    scenes().processFrame(33, input, screen, Themes::Dark);
+    CHECK(lobby.m_pairCodeVisible && !lobby.m_localMatchConfirmed);
+    CHECK(lobby.m_menuModal.isVisible() && !input.hasEvents());
+    input.pushEvent({EventType::KeyDown, Key::ENTER});
+    scenes().processFrame(33, input, screen, Themes::Dark);
+    CHECK(!lobby.m_pairCodeVisible && lobby.m_localMatchConfirmed);
+    lobby.cancelPairing();
+    drainScenes();
+    auditSent.clear();
+}
+
+void lobbyNavigation() {
+    drainScenes();
+    NvsBlobStore::db.clear();
+    ChessScene game;
+    LobbyScene lobby;
+    game.setup();
+    lobby.setup(&game);
+    CHECK(scenes().push(&lobby));
+    Canvas frame;
+    CHECK(frame.create(SCREEN_W, SCREEN_H, false));
+    auto& menu = lobby.m_menuModal;
+    auto press = [&](uint8_t code) {
+        InputEvent e;
+        e.type = EventType::KeyDown;
+        e.key = code;
+        CHECK(lobby.routeInput(e));
+        lobby.drawWidgets(frame, Themes::Dark);
+    };
+    lobby.drawWidgets(frame, Themes::Dark);
+    CHECK(menu.style() == Modal::Style::Home && menu.buttonCount() == 6);
+    CHECK(menu.isFocused() && menu.selectedButton() == 0);
+    // Both of the Queen's eyes close and reopen without disturbing menu focus.
+    auto checkEyes = [&](uint16_t color) {
+        CHECK(frame.getPixel(46, 79) == color);
+        CHECK(frame.getPixel(64, 79) == color);
+        CHECK(menu.isFocused() && menu.selectedButton() == 0);
+        CHECK(frame.getPixel(217, 25) == Themes::Dark.accent);
+    };
+    const auto iris = CardGFX::HAL::rgb565(83, 253, 219);
+    checkEyes(iris);
+    lobby.tickWidgets(3380);
+    lobby.drawWidgets(frame, Themes::Dark);
+    checkEyes(CardGFX::HAL::rgb565(149, 66, 58));
+    lobby.tickWidgets(140);
+    lobby.drawWidgets(frame, Themes::Dark);
+    checkEyes(iris);
+    for (unsigned i = 0; i < menu.buttonCount(); ++i) {
+        if (i) press('.');
+        CHECK(menu.selectedButton() == i);
+        CHECK(frame.getPixel(217, 25 + 16 * i) == Themes::Dark.accent);
+    }
+    press(Key::ENTER);
+    CHECK(lobby.m_state == LobbyScene::LobbyState::PuzzleCategory);
+    CHECK(menu.style() == Modal::Style::Puzzle);
+    press(Key::ESCAPE);
+    CHECK(menu.style() == Modal::Style::Home && menu.selectedButton() == 0);
+    press(Key::ENTER);
+    CHECK(lobby.m_state == LobbyScene::LobbyState::VariantSelect);
+    press(Key::ENTER);
+    CHECK(lobby.m_state == LobbyScene::LobbyState::TimeSelect);
+    CHECK(menu.style() == Modal::Style::Clock);
+    press('.');
+    press(Key::ENTER);
+    CHECK(lobby.m_selectedTimeControl == TimeControl::Bullet1);
+    CHECK(lobby.m_state == LobbyScene::LobbyState::LocalWhiteSelect);
+    drainScenes();
+    NvsBlobStore::db.clear();
+}
+
+#ifdef CARDGFX_GALLERY
+#include "gallery.inc"
+#else
 int main() {
+    lobbyNavigation();
+    drawOfferBeforeFirstPaint();
+    pairingBeforeFirstPaint();
+    steadyOnlineClocks();
     StorageTests::run();
     TurnTests::run();
     keyboard(); canvas(); puzzle(); puzzleCategory(); castling(); legacyResume(); timeout(); longGame(); runningClock();
@@ -682,3 +851,4 @@ int main() {
     wireless::regressions();
     std::puts("Scene regressions passed (keyboard, clipping, puzzles, puzzle categories, Chess960, legacy resume, local/remote timeout, 260-ply game and repetition, running clock save, bad tags, resignation, clock bounds, online quit, pair code).");
 }
+#endif

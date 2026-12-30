@@ -62,11 +62,13 @@ struct Device {
         CHECK(ProfileStorage::load(profiles) == ProfileStorage::LoadStatus::Loaded);
         CHECK(profiles.historyCount == 1 && profiles.history[0].outcome == outcome);
         CHECK(profiles.history[0].termination == reason);
-        const bool won = (outcome == GameOutcome::WhiteWin) ==
+        const bool draw = outcome == GameOutcome::Draw;
+        const bool won = !draw && (outcome == GameOutcome::WhiteWin) ==
                          (scene.m_localColor == PieceColor::White);
         CHECK(profiles.profiles[0].games == 1);
         CHECK(profiles.profiles[0].wins == unsigned(won));
-        CHECK(profiles.profiles[0].losses == unsigned(!won));
+        CHECK(profiles.profiles[0].losses == unsigned(!draw && !won));
+        CHECK(profiles.profiles[0].draws == unsigned(draw));
         NvsBlobStore::db.swap(storage);
     }
 };
@@ -295,6 +297,118 @@ void resignationAndTimeout() {
     black.checkResult(GameOutcome::BlackWin, TerminationReason::Timeout);
 }
 
+// Cross both initial packets before delivering any response. Then restore
+// both directions and check each device's independent, persisted result.
+void settleRace(Device& white, Device& black, Packets toWhite, Packets toBlack,
+                GameOutcome outcome, TerminationReason reason) {
+    for (unsigned frame = 0; frame < 12; ++frame) {
+        auditNow += 210;
+        const auto nextBlack = white.receive(toWhite);
+        toWhite = black.receive(toBlack);
+        toBlack = nextBlack;
+    }
+    white.checkResult(outcome, reason);
+    black.checkResult(outcome, reason);
+}
+
+void drawAcceptAndQuit(bool bothQuit) {
+    Device white(PieceColor::White), black(PieceColor::Black);
+    playE4(white.scene);
+    white.receive(black.receive(takePackets()));
+    auditNow += 300;
+    white.receive();
+    black.receive();
+    key(white.scene, 'd');
+    pressModalButton(white.scene.m_actionModal, "Offer");
+    white.receive(black.receive(takePackets()));
+    for (unsigned i = 0; i < 9; ++i) {
+        auditNow += 510;
+        black.receive(white.receive()); // Only Black's heartbeats are lost.
+    }
+    CHECK(white.scene.m_disconnectShown && !black.scene.m_disconnectShown);
+    pressModalButton(white.scene.m_actionModal, "Quit");
+    auto toBlack = takePackets();
+    pressModalButton(black.scene.m_actionModal, "Accept");
+    auto toWhite = takePackets();
+    if (bothQuit) {
+        // Both lose contact while the acceptance is in flight. Black queues
+        // a quit, which must reuse the rejected acceptance's event ID.
+        auditNow += 4200;
+        toWhite = black.receive();
+        toBlack = white.receive();
+        pressModalButton(black.scene.m_actionModal, "Quit");
+    }
+    settleRace(white, black, toWhite, toBlack,
+               bothQuit ? GameOutcome::WhiteWin : GameOutcome::BlackWin,
+               TerminationReason::Resignation);
+}
+
+void flagAtResign() {
+    Device white(PieceColor::White, TimeControl::Bullet1);
+    Device black(PieceColor::Black, TimeControl::Bullet1);
+    key(white.scene, 'r');
+    white.scene.m_clock.setRemainingMs(PieceColor::White, 1, auditNow);
+    white.receive({}, 0);
+    ++auditNow; // Between the clock tick and the confirmation callback.
+    NvsBlobStore::db.swap(white.storage);
+    key(white.scene, Key::ENTER);
+    NvsBlobStore::db.swap(white.storage);
+    settleRace(white, black, {}, takePackets(), GameOutcome::BlackWin,
+               TerminationReason::Timeout);
+}
+
+void quitAfterGiftRejection() {
+    Device white(PieceColor::White, TimeControl::Bullet1);
+    Device black(PieceColor::Black, TimeControl::Bullet1);
+    key(white.scene, 'g');
+    key(white.scene, Key::ENTER);
+    takePackets();
+    auditNow += 4200;
+    black.receive();
+    pressModalButton(black.scene.m_actionModal, "Quit");
+    takePackets(); // Lose the resignation but deliver the gift rejection.
+    white.receive(black.receive(white.receive()));
+    CHECK(!white.scene.m_timeGiftPending && white.scene.m_disconnectShown);
+    pressModalButton(white.scene.m_actionModal, "Quit");
+    settleRace(white, black, {}, takePackets(), GameOutcome::BlackWin,
+               TerminationReason::Resignation);
+}
+
+void giftFlagAndQuit(bool giftDelivered, bool whiteQuits) {
+    Device white(PieceColor::White, TimeControl::Bullet1);
+    Device black(PieceColor::Black, TimeControl::Bullet1);
+    // K+P vs K distinguishes a timeout draw from a resignation loss.
+    for (auto device : {&white, &black}) {
+        auto& board = device->scene.m_board;
+        const auto wk = board.at(4, 0), bk = board.at(4, 7), wp = board.at(4, 1);
+        clearBoard(board);
+        board.set(4, 0, wk);
+        board.set(4, 7, bk);
+        board.set(4, 1, wp);
+    }
+    white.scene.m_clock.setRemainingMs(PieceColor::White, 1000, auditNow);
+    key(white.scene, 'g');
+    key(white.scene, Key::ENTER);
+    const auto gift = takePackets();
+    if (giftDelivered) black.receive(gift); // Drop the receipt.
+    for (unsigned i = 0; i < 21; ++i) {
+        auditNow += 210;
+        white.receive();
+        black.receive();
+    }
+    CHECK(white.scene.m_deferredLocalTimeout);
+    CHECK(white.scene.m_disconnectShown && black.scene.m_disconnectShown);
+    if (whiteQuits) pressModalButton(white.scene.m_actionModal, "Quit");
+    const auto toBlack = takePackets();
+    pressModalButton(black.scene.m_actionModal, "Quit");
+    settleRace(white, black, takePackets(), toBlack, GameOutcome::Draw,
+               TerminationReason::Timeout);
+    for (const auto* device : {&white, &black}) {
+        CHECK(device->scene.m_terminalSummary.blackRemainingMs ==
+              (giftDelivered ? 75000u : 60000u));
+    }
+}
+
 void unconfirmedQuit() {
     Device white(PieceColor::White);
     CHECK(CardGFX::scenes().push(&white.scene));
@@ -329,6 +443,13 @@ void regressions() {
     simultaneousQuit(true);
     quitOnStaleBoard();
     resignationAndTimeout();
+    drawAcceptAndQuit(false);
+    drawAcceptAndQuit(true);
+    flagAtResign();
+    quitAfterGiftRejection();
+    giftFlagAndQuit(false, true);
+    giftFlagAndQuit(true, true);
+    giftFlagAndQuit(false, false);
     unconfirmedQuit();
     auditSent.clear();
     auditIncoming.clear();

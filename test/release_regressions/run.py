@@ -87,6 +87,7 @@ class PromotionTests(unittest.TestCase):
         self.existing = []
         self.created = []
         self.uploaded = {}
+        self.published = False
         environment = patch.dict(os.environ, GH_REPO="example/project")
         environment.start()
         self.addCleanup(environment.stop)
@@ -124,6 +125,11 @@ class PromotionTests(unittest.TestCase):
             self.created.append(args)
         elif args[:3] == ("release", "upload", TAG):
             self.uploaded.update({Path(arg).name: Path(arg).read_bytes() for arg in args[3:]})
+        elif args[:3] == ("release", "edit", TAG):
+            self.assertIn("--draft=false", args)
+            self.assertIn("--prerelease", args)
+            self.assertEqual(self.uploaded, self.files)
+            self.published = True
         else:
             self.fail(f"unexpected gh call: {args}")
 
@@ -138,13 +144,37 @@ class PromotionTests(unittest.TestCase):
     def test_new_draft_gets_the_exact_approved_files(self):
         self.promote()
         self.assertIn("--draft", self.created[0])
+        self.assertFalse(self.published)
         self.assertEqual(self.uploaded, self.files)
 
     def test_prerelease_with_annotated_tag(self):
         self.tag_ref = {"type": "tag", "sha": "tag-object"}
         self.promote("prerelease")
+        self.assertIn("--draft", self.created[0])
         self.assertIn("--prerelease", self.created[0])
+        self.assertTrue(self.published)
         self.assertEqual(self.uploaded, self.files)
+
+    def test_failed_preview_upload_stays_private_and_resumes(self):
+        def fail_upload(*args):
+            if args[:2] == ("release", "upload"):
+                raise RuntimeError("upload interrupted")
+            return self.gh(*args)
+
+        with patch.object(release, "gh", fail_upload), self.assertRaisesRegex(RuntimeError, "interrupted"):
+            self.promote("prerelease")
+        self.assertIn("--draft", self.created[0])
+        self.assertFalse(self.published)
+        self.existing = [{"tag_name": TAG, "draft": True, "prerelease": True, "assets": []}]
+        self.promote("prerelease")
+        self.assertEqual(len(self.created), 1)
+        self.assertTrue(self.published)
+
+    def test_public_preview_is_never_modified(self):
+        self.existing = [{"tag_name": TAG, "draft": False, "prerelease": True, "assets": []}]
+        with self.assertRaisesRegex(ValueError, "published prerelease"):
+            self.promote("prerelease")
+        self.assertFalse(self.uploaded or self.published)
 
     def test_existing_draft_resumes_only_matching_partial_upload(self):
         self.existing = [{"tag_name": TAG, "draft": True, "prerelease": False,

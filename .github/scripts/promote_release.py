@@ -75,10 +75,11 @@ def attach(stage, tag, channel, hashes):
     pages = api("releases?per_page=100", "--paginate", "--slurp")
     matches = [r for page in pages for r in page if r["tag_name"] == tag]
     pending = dict(hashes)
+    preview = channel == "prerelease"
     if matches:
         release = matches[0]
-        if len(matches) != 1 or (release["draft"], release["prerelease"]) != (
-                channel == "draft", channel == "prerelease"):
+        if len(matches) != 1 or release["prerelease"] != preview or (
+                not release["draft"] and not preview):
             raise ValueError("Existing release does not match the requested channel")
         # A retry can finish a partial upload, but must never replace assets.
         for asset in release["assets"]:
@@ -86,11 +87,20 @@ def attach(stage, tag, channel, hashes):
             if name not in pending or asset.get("digest") != "sha256:" + pending[name]:
                 raise ValueError(f"Existing asset differs from approved bytes: {name}")
             del pending[name]
+        if not release["draft"]:
+            if pending:
+                raise ValueError("Cannot add missing files to a published prerelease")
+            return
     else:
-        gh("release", "create", tag, "--verify-tag", "--" + channel, "--title", tag,
+        # Keep both channels private until every file has uploaded. A failed
+        # preview upload can then be retried against its own draft.
+        flags = ["--draft", "--prerelease"] if preview else ["--draft"]
+        gh("release", "create", tag, "--verify-tag", *flags, "--title", tag,
            "--notes", "Cardputer Advance firmware. Review hardware evidence before publishing.")
     if pending:
         gh("release", "upload", tag, *(str(stage / name) for name in sorted(pending)))
+    if preview:
+        gh("release", "edit", tag, "--verify-tag", "--prerelease", "--draft=false")
 
 
 def promote(tag, channel, run_id, approved):

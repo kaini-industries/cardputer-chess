@@ -19,11 +19,11 @@ using namespace CardGFX;
 // ChessScene: chess game UI with local and online multiplayer.
 //
 // Layout (240x135):
-//   StatusBar     (0,0)   240x12  -- turn indicator, move number, status
-//   Board Grid    (0,12)  120x120 -- 8x8 @ 15px cells
-//   Moves Label   (120,12) 120x10 -- "Moves" header
-//   Move List     (120,22) 120x101 -- scrollable move history
-//   Hint Bar      (120,123) 120x12 -- keyboard shortcuts
+//   Status bar    (0,0)    240x15  -- turn, move number/clocks, status
+//   Board grid    (0,15)   120x120 -- 8x8 @ 15px cells
+//   Moves label   (120,15) 120x15  -- game mode or opponent
+//   Move list     (120,30) 120x89  -- aligned White and Black columns
+//   Hint bar      (120,119)120x16  -- keyboard shortcuts
 // =====================================================================
 
 class ChessScene : public Scene {
@@ -105,6 +105,7 @@ private:
     GameOutcome m_resultOutcome = GameOutcome::None;
     TerminationReason m_termination = TerminationReason::None;
     bool m_resultRecorded = false;
+    bool m_resultDiscardPending = false;
     bool m_terminalSummaryReady = false;
     bool m_terminalJournaled = false;
     GameSummary m_terminalSummary;
@@ -213,12 +214,30 @@ private:
     // not keep an abandoned game looking connected.
     uint32_t m_lastValidPeerPacketTime = 0;
 
+    const char* m_networkNotice = nullptr;
+    uint32_t m_networkNoticeUntil = 0;
+    void showNetworkNotice(const char* message);
+
     // ── Widgets ───────────────────────────────────────────────────
-    StatusBar m_statusBar;
-    Grid      m_boardGrid;
-    Label     m_movesLabel;
-    List      m_moveList;
-    Label     m_hintBar;
+    // Keep the CardGFX widgets' storage, scrolling and dirty tracking. Only
+    // the chess scene needs to know how to paint a clock or a pair of moves.
+    template<class Base, void (ChessScene::*Draw)(Canvas&, const Theme&) const>
+    class GameWidget final : public Base {
+    public:
+        explicit GameWidget(const ChessScene& scene) : m_scene(scene) {}
+        void onDraw(Canvas& c, const Theme& t) override { (m_scene.*Draw)(c, t); }
+    private:
+        const ChessScene& m_scene;
+    };
+    void drawStatus(Canvas&, const Theme&) const;
+    void drawHeading(Canvas&, const Theme&) const;
+    void drawHistory(Canvas&, const Theme&) const;
+    void drawHints(Canvas&, const Theme&) const;
+    GameWidget<StatusBar, &ChessScene::drawStatus> m_statusBar{*this};
+    Grid m_boardGrid;
+    GameWidget<Label, &ChessScene::drawHeading> m_movesLabel{*this};
+    GameWidget<List, &ChessScene::drawHistory> m_moveList{*this};
+    GameWidget<Widget, &ChessScene::drawHints> m_hintBar{*this};
     Modal     m_promotionModal;
     Modal     m_gameOverModal;
     Modal     m_exitModal;
@@ -237,7 +256,7 @@ private:
     void updateHintBar();
     void updateMovesLabel();
     void updateBoardHighlights();
-    void addMoveToList(const char* san);
+    void addMoveToList(const char* san, const ChessBoard& positionAfter);
     void checkGameEnd(bool notifyPeer = true,
                       uint32_t terminalTimestamp = 0);
     void showPromotionModal(const Move& baseMove);

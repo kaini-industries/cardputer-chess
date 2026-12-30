@@ -58,6 +58,7 @@ public:
     // ── Selection ────────────────────────────────────────────────
 
     uint8_t selected() const { return m_selected; }
+    uint8_t scrollOffset() const { return m_scrollOffset; }
 
     void setSelected(uint8_t index) {
         if (index < m_itemCount) {

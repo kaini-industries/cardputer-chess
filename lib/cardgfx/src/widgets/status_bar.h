@@ -25,6 +25,10 @@ public:
 
     StatusBar() { m_focusable = false; }
 
+    const char* left() const   { return m_left; }
+    const char* center() const { return m_center; }
+    const char* right() const  { return m_right; }
+
     void setLeft(const char* text) {
         strncpy(m_left, text ? text : "", MAX_SEG_LEN - 1);
         m_left[MAX_SEG_LEN - 1] = '\0';
